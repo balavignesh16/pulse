@@ -1,0 +1,17 @@
+# Local environment secrets (never commit)
+.env
+.env.local
+
+# Build outputs & test artifacts
+bin/
+*.exe
+*.out
+*.prof
+\$prof
+coverage.out
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
