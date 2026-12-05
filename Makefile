@@ -12,10 +12,10 @@ GO ?= go
 GOTOOLCHAIN ?= local
 export GOTOOLCHAIN
 
-.PHONY: help build run test test-race fmt vet verify clean docker-build up down
+.PHONY: help build run simulate test test-race fmt vet verify clean docker-build up down
 
 help:
-	@echo Available targets: build, run, test, test-race, fmt, vet, verify, clean, docker-build, up, down
+	@echo Available targets: build, run, simulate, test, test-race, fmt, vet, verify, clean, docker-build, up, down
 
 build:
 	$(MKDIR_BIN)
@@ -23,6 +23,9 @@ build:
 
 run:
 	$(GO) run ./src/cmd/pulse
+
+simulate:
+	$(GO) run ./src/cmd/pulse -simulate -regime=full-cycle -ticks=504 -workers=6
 
 test:
 	$(GO) test -v ./...
