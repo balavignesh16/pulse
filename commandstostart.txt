@@ -1,0 +1,13 @@
+cd D:\pulse
+
+# Start the complete application
+docker compose up --build -d
+
+# View running services
+docker compose ps
+
+# Open dashboard
+start http://localhost:8080
+
+# Stop services while preserving database data
+docker compose down
