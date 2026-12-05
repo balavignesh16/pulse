@@ -12,10 +12,10 @@ GO ?= go
 GOTOOLCHAIN ?= local
 export GOTOOLCHAIN
 
-.PHONY: help build run simulate test test-race fmt vet verify clean docker-build up down
+.PHONY: help build run simulate simulate-docker web-test web-build test test-race fmt vet verify clean docker-build up down
 
 help:
-	@echo Available targets: build, run, simulate, test, test-race, fmt, vet, verify, clean, docker-build, up, down
+	@echo Available targets: build, run, simulate, simulate-docker, web-test, web-build, test, test-race, fmt, vet, verify, clean, docker-build, up, down
 
 build:
 	$(MKDIR_BIN)
@@ -26,6 +26,16 @@ run:
 
 simulate:
 	$(GO) run ./src/cmd/pulse -simulate -regime=full-cycle -ticks=504 -workers=6
+
+simulate-docker:
+	docker compose --env-file .env up -d postgres --wait
+	docker compose --env-file .env run --rm pulse -simulate -regime=full-cycle -ticks=504 -workers=6
+
+web-test:
+	cd web && npm ci && npm run typecheck && npm test
+
+web-build:
+	cd web && npm ci && npm run build
 
 test:
 	$(GO) test -v ./...
@@ -51,7 +61,7 @@ docker-build:
 	docker build -t pulse:local .
 
 up:
-	docker compose up --build -d
+	docker compose --env-file .env up --build -d
 
 down:
-	docker compose down
+	docker compose --env-file .env down

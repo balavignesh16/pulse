@@ -195,7 +195,15 @@ func main() {
 	}
 
 	readiness := resolveReadiness(cfg.DB.IsConfigured(), pool, connectErr)
-	srv := server.New(cfg.HTTPAddr, logger, readiness)
+	staticDir := ""
+	if info, statErr := os.Stat("web/dist"); statErr == nil && info.IsDir() {
+		staticDir = "web/dist"
+	}
+	srv := server.NewWithAPI(cfg.HTTPAddr, logger, readiness, &server.APIConfig{
+		Pool:              pool,
+		ComplianceHMACKey: cfg.ComplianceHMACKey,
+		StaticDir:         staticDir,
+	})
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- srv.Start(nil)

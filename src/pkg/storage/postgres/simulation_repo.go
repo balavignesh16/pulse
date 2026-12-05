@@ -377,9 +377,9 @@ func (r *SimulationRepository) CreateSimulationRun(ctx context.Context, run Simu
 	_, err := r.pool.Exec(ctx, `
 		INSERT INTO simulation_runs (
 			run_id, scenario_id, seed, regime_profile, total_ticks,
-			start_year, worker_count, compliance_key_fingerprint, last_completed_tick, status
+			start_year, worker_count, compliance_key_fingerprint, last_completed_tick, status, summary_json
 		)
-		VALUES ($1, $2, $3::numeric, $4, $5, $6, $7, $8, -1, 'RUNNING')`,
+		VALUES ($1, $2, $3::numeric, $4, $5, $6, $7, $8, -1, 'RUNNING', COALESCE(NULLIF($9, '')::jsonb, '{}'::jsonb))`,
 		run.RunID,
 		run.ScenarioID,
 		fmt.Sprintf("%d", run.Seed),
@@ -388,6 +388,7 @@ func (r *SimulationRepository) CreateSimulationRun(ctx context.Context, run Simu
 		run.StartYear,
 		run.WorkerCount,
 		run.ComplianceKeyFingerprint,
+		string(run.SummaryJSON),
 	)
 	if err != nil {
 		return fmt.Errorf("%w: create simulation run %s: %v", ErrSimulationConflict, run.RunID, err)
@@ -474,21 +475,20 @@ func (r *SimulationRepository) UpdateRunProgressTick(ctx context.Context, runID 
 }
 
 // FinishSimulationRun sets terminal status ('COMPLETED', 'FAILED', or 'ABORTED'), summary, and timestamp.
+// When summaryJSON is empty, any existing summary_json (such as Tick-0 initial_portfolios for resume) is preserved.
 func (r *SimulationRepository) FinishSimulationRun(ctx context.Context, runID, status, errMsg string, summaryJSON []byte) error {
 	if err := r.ensureReady(ctx); err != nil {
 		return err
 	}
-	if len(summaryJSON) == 0 {
-		summaryJSON = []byte("{}")
-	}
+	summaryArg := string(summaryJSON)
 	_, err := r.pool.Exec(ctx, `
 		UPDATE simulation_runs
 		SET status = $2,
 		    error_message = $3,
-		    summary_json = $4::jsonb,
+		    summary_json = CASE WHEN $4 = '' THEN summary_json ELSE $4::jsonb END,
 		    completed_at = NOW()
 		WHERE run_id = $1`,
-		runID, status, errMsg, string(summaryJSON),
+		runID, status, errMsg, summaryArg,
 	)
 	return err
 }
@@ -906,7 +906,12 @@ func (r *SimulationRepository) CheckRunINV06Parity(ctx context.Context, runID st
 			(SELECT COUNT(*) FROM compliance_decisions cd
 			 WHERE cd.run_id = $1 AND cd.verdict = 'APPROVED'
 			   AND NOT EXISTS (SELECT 1 FROM executions e WHERE e.compliance_decision_id = cd.decision_id)
-			   AND NOT EXISTS (SELECT 1 FROM audit_events ae WHERE ae.decision_id = cd.decision_id AND ae.stage = 'EXECUTION_FAILURE')),
+			   AND NOT EXISTS (
+			       SELECT 1 FROM audit_events ae
+			       WHERE ae.decision_id = cd.decision_id
+			         AND ae.stage = 'EXECUTION_FAILURE'
+			         AND (ae.payload_json->>'outcome_status') IS DISTINCT FROM 'INDETERMINATE'
+			   )),
 			(SELECT COUNT(*) FROM compliance_decisions cd
 			 JOIN executions e ON e.compliance_decision_id = cd.decision_id
 			 WHERE cd.run_id = $1 AND cd.verdict = 'REJECTED'),

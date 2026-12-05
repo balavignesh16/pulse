@@ -37,6 +37,16 @@ func WithBeforeCommitHook(hook BeforeCommitHook) EngineOption {
 	}
 }
 
+// CommitWrapper wraps tx.Commit for deterministic post-commit acknowledgement-loss testing.
+type CommitWrapper func(ctx context.Context, commitFn func(context.Context) error) error
+
+// WithCommitWrapper attaches a test commit wrapper around tx.Commit.
+func WithCommitWrapper(wrapper CommitWrapper) EngineOption {
+	return func(e *Engine) {
+		e.commitWrapper = wrapper
+	}
+}
+
 // Engine performs fail-closed, idempotent, atomic PostgreSQL trade settlement
 // paired with transactional immutable hash-chained audit logging.
 type Engine struct {
@@ -44,6 +54,7 @@ type Engine struct {
 	comp             *compliance.Engine
 	audit            *audit.Recorder
 	beforeCommitHook BeforeCommitHook
+	commitWrapper    CommitWrapper
 }
 
 // NewEngine constructs an execution Engine with all required dependencies.
@@ -162,8 +173,8 @@ func (e *Engine) executeTx(ctx context.Context, req ExecuteRequest) (ExecutionRe
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return ExecutionResult{}, fmt.Errorf("execution: commit transaction: %w", err)
+	if err := e.commitTransaction(ctx, tx); err != nil {
+		return ExecutionResult{}, err
 	}
 
 	return ExecutionResult{
@@ -280,8 +291,8 @@ func (e *Engine) executeBatchTx(ctx context.Context, req BatchExecuteRequest) (B
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return BatchExecutionResult{}, fmt.Errorf("execution: commit batch tx: %w", err)
+	if err := e.commitTransaction(ctx, tx); err != nil {
+		return BatchExecutionResult{}, err
 	}
 
 	return BatchExecutionResult{
@@ -880,6 +891,19 @@ func upsertPositionRow(ctx context.Context, tx pgx.Tx, portfolioID string, asset
 	return nil
 }
 
+func (e *Engine) commitTransaction(ctx context.Context, tx pgx.Tx) error {
+	var err error
+	if e.commitWrapper != nil {
+		err = e.commitWrapper(ctx, tx.Commit)
+	} else {
+		err = tx.Commit(ctx)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrCommitOutcomeIndeterminate, err)
+	}
+	return nil
+}
+
 func (e *Engine) recordFailureIfAuditable(
 	ctx context.Context,
 	runID string,
@@ -894,6 +918,11 @@ func (e *Engine) recordFailureIfAuditable(
 		proposal.Tick < 0 {
 		return execErr
 	}
+	isIndeterminate := errors.Is(execErr, ErrCommitOutcomeIndeterminate)
+	outcomeStatus := "ROLLED_BACK"
+	if isIndeterminate {
+		outcomeStatus = "INDETERMINATE"
+	}
 	payload := audit.ExecutionFailureAuditPayload{
 		ProposalID:     proposal.ProposalID,
 		DecisionID:     decisionID,
@@ -904,10 +933,11 @@ func (e *Engine) recordFailureIfAuditable(
 		Side:           string(proposal.Side),
 		ErrorCode:      errorCode,
 		ErrorMessage:   execErr.Error(),
-		RolledBack:     true,
+		RolledBack:     !isIndeterminate,
+		OutcomeStatus:  outcomeStatus,
 	}
-	// Separate transaction after financial rollback; WithoutCancel guarantees an audit
-	// failure record persists even when a mid-transaction context cancellation triggered rollback.
+	// Separate transaction after execution error; WithoutCancel guarantees an audit
+	// failure record persists even when context cancellation occurred.
 	if _, auditErr := e.audit.RecordExecutionFailure(context.WithoutCancel(ctx), runID, payload); auditErr != nil {
 		return fmt.Errorf("%w (separate-tx failure audit error: %v)", execErr, auditErr)
 	}
@@ -916,6 +946,8 @@ func (e *Engine) recordFailureIfAuditable(
 
 func classifyErrorCode(err error) string {
 	switch {
+	case errors.Is(err, ErrCommitOutcomeIndeterminate):
+		return "EXEC_COMMIT_INDETERMINATE"
 	case errors.Is(err, ErrApprovalRequired):
 		return "EXEC_APPROVAL_REQUIRED"
 	case errors.Is(err, compliance.ErrApprovalRejected):

@@ -15,6 +15,7 @@ import (
 	"pulse/src/pkg/domain"
 	"pulse/src/pkg/execution"
 	"pulse/src/pkg/market"
+	"pulse/src/pkg/risk"
 	"pulse/src/pkg/simulation"
 	"pulse/src/pkg/storage/migrations"
 	"pulse/src/pkg/storage/postgres"
@@ -237,11 +238,23 @@ func TestSimulationCrashRegimeRejectionsCancellationAndResume(t *testing.T) {
 	coord := buildTestCoordinator(t, pool)
 	simRepo, _ := postgres.NewSimulationRepository(pool)
 
-	// 1. Start a 30-tick sharp crash run and cancel after ~200ms to exercise ABORTED + partial resume.
+	// 1. Start a 30-tick sharp crash run and deterministically cancel once >= 1 execution commits.
 	abortCtx, abortCancel := context.WithCancel(ctx)
 	go func() {
-		time.Sleep(150 * time.Millisecond)
-		abortCancel()
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-abortCtx.Done():
+				return
+			case <-ticker.C:
+				var execCount int
+				if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM executions WHERE run_id = 'RUN-CRASH-RESUME'`).Scan(&execCount); err == nil && execCount >= 1 {
+					abortCancel()
+					return
+				}
+			}
+		}
 	}()
 
 	cfg := simulation.DefaultRunConfig("RUN-CRASH-RESUME", "SCEN-CRASH-RESUME", seed.DefaultSeed, simulation.ProfileSharpCrash, 4)
@@ -301,5 +314,242 @@ func TestSimulationCrashRegimeRejectionsCancellationAndResume(t *testing.T) {
 	runRec, err := simRepo.GetSimulationRun(ctx, cfg.RunID)
 	if err != nil || runRec.Status != "COMPLETED" || runRec.LastCompletedTick != 30 {
 		t.Fatalf("unexpected final simulation_runs row: %+v err=%v", runRec, err)
+	}
+}
+
+func TestSimulationAllApprovedSingleTxAndMixedBatchAtomicityT10X02(t *testing.T) {
+	pool, ds := setupMigratedSeededDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	rawKey := []byte("pulse-simulation-integration-hmac-key-32b!")
+	comp, _ := compliance.NewEngine(rawKey)
+	rec, _ := audit.NewRecorder(pool)
+	simRepo, _ := postgres.NewSimulationRepository(pool)
+
+	var cs seed.ClientSeed
+	for _, c := range ds.Clients {
+		if len(c.Restrictions.RestrictedAssets) > 0 && c.InitialPortfolio.Cash.Amount.GreaterThan(decimal.NewFromInt(200000)) {
+			cs = c
+			break
+		}
+	}
+	if cs.Client.ID == "" {
+		t.Fatal("expected seeded client with restricted assets")
+	}
+
+	clients, err := simRepo.LoadSimulationClients(ctx)
+	if err != nil {
+		t.Fatalf("LoadSimulationClients: %v", err)
+	}
+	var loaded postgres.LoadedClientState
+	for _, lc := range clients {
+		if lc.Client.ID == cs.Client.ID {
+			loaded = lc
+			break
+		}
+	}
+
+	mkt, _ := market.NewMarketAgent(market.DefaultGeneratorConfig(seed.DefaultSeed, "T10X02", market.PresetNormalGrowth()))
+	snap0 := mkt.CurrentSnapshot()
+	pxEq, _ := snap0.Price(domain.AssetBroadMarketEquity)
+	pxBond, _ := snap0.Price(domain.AssetShortGovBond)
+
+	// 1. All-approved single-TX path rollback leaves zero orphaned proposals, decisions, executions, or audits.
+	engFault, _ := execution.NewEngine(pool, comp, rec, execution.WithBeforeCommitHook(func(context.Context) error {
+		return errors.New("injected pre-commit fault")
+	}))
+	appProp := domain.TradeProposal{
+		ProposalID:     "PROP-T10X02-FAULT",
+		IdempotencyKey: "IDEM-T10X02-FAULT",
+		ClientID:       cs.Client.ID,
+		Tick:           0,
+		AssetID:        domain.AssetShortGovBond,
+		Side:           domain.SideBuy,
+		Quantity:       decimal.NewFromInt(5),
+		ReferencePrice: pxBond.Price,
+		Rationale:      "all-approved-atomic-rollback",
+	}
+	riskAgent := risk.NewRiskAgent()
+	appRisk, _ := riskAgent.Assess(ctx, risk.AssessmentInput{Portfolio: loaded.Portfolio, ClientConfig: loaded.ClientConfig, Proposal: appProp, Snapshot: snap0})
+	appDec, _ := comp.Evaluate(ctx, compliance.CheckRequest{Portfolio: loaded.Portfolio, Policy: loaded.Policy, Proposal: appProp, RiskAssessment: appRisk, Snapshot: snap0})
+	if !appDec.IsApproved() {
+		t.Fatalf("expected bond buy approved, got %+v", appDec.ViolatedRules)
+	}
+	if _, err := engFault.ExecuteApprovedBatch(ctx, execution.BatchExecuteRequest{
+		RunID:    "RUN-T10X02-FAULT",
+		Policy:   loaded.Policy,
+		Snapshot: snap0,
+		Legs:     []execution.ApprovedLeg{{ExecutionID: "EXEC-T10X02-FAULT", Proposal: appProp, RiskAssessment: &appRisk, AssessmentID: "RISK-T10X02-FAULT", Decision: appDec}},
+	}); !errors.Is(err, execution.ErrInjectedFailure) {
+		t.Fatalf("expected ErrInjectedFailure, got %v", err)
+	}
+	var cnt int
+	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM trade_proposals WHERE proposal_id = $1`, appProp.ProposalID).Scan(&cnt)
+	if cnt != 0 {
+		t.Fatalf("expected all-approved single-TX rollback to leave 0 trade_proposals, got %d", cnt)
+	}
+
+	// 2. Mixed batch (1 APPROVED + 1 REJECTED restricted asset) via PersistEvaluatedBatch + ExecuteApprovedBatch.
+	var restrictedAsset domain.AssetID
+	for aid := range loaded.Policy.RestrictedAssets {
+		restrictedAsset = aid
+		break
+	}
+	pxRestr, _ := snap0.Price(restrictedAsset)
+	if restrictedAsset == "" {
+		pxRestr = pxEq
+	}
+	mixProps := []domain.TradeProposal{
+		{
+			ProposalID:     "PROP-T10X02-MIX-OK",
+			IdempotencyKey: "IDEM-T10X02-MIX-OK",
+			ClientID:       cs.Client.ID,
+			Tick:           0,
+			AssetID:        domain.AssetShortGovBond,
+			Side:           domain.SideBuy,
+			Quantity:       decimal.NewFromInt(5),
+			ReferencePrice: pxBond.Price,
+			Rationale:      "mixed-approved",
+		},
+		{
+			ProposalID:     "PROP-T10X02-MIX-REJ",
+			IdempotencyKey: "IDEM-T10X02-MIX-REJ",
+			ClientID:       cs.Client.ID,
+			Tick:           0,
+			AssetID:        restrictedAsset,
+			Side:           domain.SideBuy,
+			Quantity:       decimal.NewFromInt(1),
+			ReferencePrice: pxRestr.Price,
+			Rationale:      "mixed-rejected",
+		},
+	}
+	mixRisk, _ := riskAgent.AssessBatch(ctx, risk.BatchAssessmentInput{Portfolio: loaded.Portfolio, ClientConfig: loaded.ClientConfig, Proposals: mixProps, Snapshot: snap0})
+	mixDecs, _ := comp.EvaluateBatch(ctx, compliance.BatchCheckRequest{Portfolio: loaded.Portfolio, Policy: loaded.Policy, Proposals: mixProps, RiskAssessments: mixRisk.LegAssessments, Snapshot: snap0})
+	if !mixDecs[0].IsApproved() || mixDecs[1].IsApproved() {
+		t.Fatalf("expected [APPROVED, REJECTED], got [%s, %s]", mixDecs[0].Verdict, mixDecs[1].Verdict)
+	}
+
+	const runMixed = "RUN-T10X02-MIXED"
+	if err := simRepo.PersistEvaluatedBatch(ctx, runMixed, mixProps, []string{"RISK-MIX-1", "RISK-MIX-2"}, mixRisk.LegAssessments, mixDecs, rec); err != nil {
+		t.Fatalf("PersistEvaluatedBatch: %v", err)
+	}
+	engClean, _ := execution.NewEngine(pool, comp, rec)
+	if _, err := engClean.ExecuteApprovedBatch(ctx, execution.BatchExecuteRequest{
+		RunID:    runMixed,
+		Policy:   loaded.Policy,
+		Snapshot: snap0,
+		Legs:     []execution.ApprovedLeg{{ExecutionID: "EXEC-MIX-1", Proposal: mixProps[0], RiskAssessment: &mixRisk.LegAssessments[0], AssessmentID: "RISK-MIX-1", Decision: mixDecs[0]}},
+	}); err != nil {
+		t.Fatalf("ExecuteApprovedBatch mixed approved leg: %v", err)
+	}
+
+	// Verify PriorTickGrossNotional lookup reflects committed tick-0 execution (T-10-X-02a).
+	priorGross, err := simRepo.SumExecutedGrossNotionalAtTick(ctx, cs.Client.ID, 0)
+	if err != nil || !priorGross.Amount.IsPositive() {
+		t.Fatalf("expected positive SumExecutedGrossNotionalAtTick, got %+v err=%v", priorGross, err)
+	}
+	parity, err := simRepo.CheckRunINV06Parity(ctx, runMixed)
+	if err != nil || !parity.Satisfied || parity.ApprovedDecisionCount != 1 || parity.RejectedDecisionCount != 1 || parity.ExecutionCount != 1 {
+		t.Fatalf("unexpected mixed-batch INV-06 parity: %+v err=%v", parity, err)
+	}
+}
+
+// TestSimulationDeterministicPartialTickMultiAbortAndRepeatedResume deterministically cancels
+// a simulation immediately after >= 1 execution commits (partial tick), resumes WITHOUT caller-supplied
+// InitialPortfolios, cancels a second time after last_completed_tick >= 1, and resumes again to completion,
+// verifying INV-01..INV-07 parity against a clean uninterrupted run.
+func TestSimulationDeterministicPartialTickMultiAbortAndRepeatedResume(t *testing.T) {
+	pool, _ := setupMigratedSeededDB(t)
+	poolClean, _ := setupMigratedSeededDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	coord := buildTestCoordinator(t, pool)
+	coordClean := buildTestCoordinator(t, poolClean)
+
+	const totalTicks = 20
+	cfg := simulation.DefaultRunConfig("RUN-DET-RESUME", "SCEN-DET-RESUME", seed.DefaultSeed, simulation.ProfileFullCycle, 4)
+	cfg.TotalTicks = totalTicks
+
+	// 1. First abort: deterministically cancel as soon as >= 1 execution commits in PostgreSQL.
+	abortCtx1, abortCancel1 := context.WithCancel(ctx)
+	go func() {
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-abortCtx1.Done():
+				return
+			case <-ticker.C:
+				var execCount int
+				if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM executions WHERE run_id = $1`, cfg.RunID).Scan(&execCount); err == nil && execCount >= 1 {
+					abortCancel1()
+					return
+				}
+			}
+		}
+	}()
+
+	abortSum1, abortErr1 := coord.Run(abortCtx1, cfg)
+	if abortErr1 == nil || abortSum1.Status != "ABORTED" {
+		t.Fatalf("expected ABORTED on first deterministic cancel, got status=%s err=%v", abortSum1.Status, abortErr1)
+	}
+
+	// 2. First resume WITHOUT InitialPortfolios, deterministically cancelled after last_completed_tick >= 1.
+	resumeCfg := cfg
+	resumeCfg.ResumeRunID = cfg.RunID
+	resumeCfg.InitialPortfolios = nil // Must be recovered automatically from simulation_runs.summary_json.
+
+	abortCtx2, abortCancel2 := context.WithCancel(ctx)
+	go func() {
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-abortCtx2.Done():
+				return
+			case <-ticker.C:
+				var lastTick int
+				if err := pool.QueryRow(ctx, `SELECT last_completed_tick FROM simulation_runs WHERE run_id = $1`, cfg.RunID).Scan(&lastTick); err == nil && lastTick >= 1 {
+					abortCancel2()
+					return
+				}
+			}
+		}
+	}()
+
+	abortSum2, abortErr2 := coord.Run(abortCtx2, resumeCfg)
+	if abortErr2 == nil || abortSum2.Status != "ABORTED" {
+		t.Fatalf("expected ABORTED on second deterministic cancel, got status=%s err=%v", abortSum2.Status, abortErr2)
+	}
+
+	// 3. Final resume to completion (again with InitialPortfolios == nil).
+	finalSum, err := coord.Run(ctx, resumeCfg)
+	if err != nil {
+		t.Fatalf("final resume failed: %v", err)
+	}
+	if finalSum.Status != "COMPLETED" || finalSum.CompletedTick != totalTicks || !finalSum.Invariants.AllSatisfied {
+		t.Fatalf("final resumed run failed invariants: %+v", finalSum)
+	}
+
+	// 4. Verify multi-leg SELL/BUY executions occurred and match an uninterrupted run (INV-07).
+	cleanSum, err := coordClean.Run(ctx, cfg)
+	if err != nil || !cleanSum.Invariants.AllSatisfied {
+		t.Fatalf("clean baseline run failed: err=%v sum=%+v", err, cleanSum)
+	}
+	if finalSum.TotalExecutions == 0 {
+		t.Fatal("expected executions > 0 across 20-tick run")
+	}
+	for i := range finalSum.Clients {
+		ca := finalSum.Clients[i]
+		cb := cleanSum.Clients[i]
+		if ca.ClientID != cb.ClientID ||
+			!ca.FinalNAV.Equal(cb.FinalNAV) ||
+			!ca.FinalCash.Equal(cb.FinalCash) ||
+			ca.ExecutionCount != cb.ExecutionCount ||
+			!ca.TotalFeesCharged.Equal(cb.TotalFeesCharged) {
+			t.Fatalf("INV-07 mismatch after multi-abort resume on %s: resumed=%+v clean=%+v", ca.ClientID, ca, cb)
+		}
 	}
 }

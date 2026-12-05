@@ -4,6 +4,63 @@ All notable project changes—both documentation/architecture and code—are rec
 
 ---
 
+## [2026-12-05] — Phase 5 (`TASK-014`): Multi-Stage Docker Packaging, Compose Hardening & Remediation
+
+### Added / Accepted (`Flint PASS WITH FINDINGS`; ChatGPT Adjudication: ACCEPTED)
+- **`TASK-014` — Packaging & Remediation (`.dockerignore`, `Dockerfile`, `docker-compose.yml`, `.env.example`, `Makefile`, `README.md`; Zero `src/`/`tests/`/Migration Edits) — Accepted (`Flint PASS WITH FINDINGS`):**
+  - Added `node:24.11-alpine3.21` frontend build stage to `Dockerfile`, copying `/web/dist` into `/app/web/dist` alongside `CGO_ENABLED=0` Go `1.24.5` binary on non-root `alpine:3.21`.
+  - Resolved Flint findings: `T-14-F-D-01` (**Medium**, `.dockerignore` exclusions), `T-14-F-C-01` (**High**, removed fixed `container_name`s from `docker-compose.yml`), and `T-14-F-C-02` (**Medium**, `PULSE_ENV=production` default in `docker-compose.yml` & `.env.example`). Residual non-blocking Info findings and limitations remain documented.
+  - **Independent Verification:** Flint verified a fresh isolated Compose volume + `50 × 504` `full-cycle` simulation (`COMPLETED`, tick `504`, `all_satisfied=true`, `INV-01`–`INV-04` & `INV-06` satisfied, independent wall time **`78.561s`** `< 180s`; `INV-05`/`INV-07` verified by `TASK-010`/`TASK-011` suites). Hydrogen verified `pulse_t14_fresh_20261205` (`58.12s` / `60.34s` wall, `UI_ROOT_STATUS=200`, `AUDIT_CHAIN_VERIFIED=True`), missing-secret fail-closed, full `go test -count=1 ./...` (`0` skips), `gofmt -l`, `go vet`, `go build`, `go mod verify`, and `web` checks. *(Preserves `TASK-003`–`TASK-013` accepted, `ADR-019` `Accepted — Design Only`, `SUBMISSION.md` as draft, and no commit/tag/push yet.)*
+
+---
+
+## [2026-12-05] — Phase 5 (`TASK-013`): Go REST API, Resume Baseline Fix & React + TypeScript Portfolio Dashboard
+
+### Added / Accepted (`Flint PASS WITH FINDINGS`; ChatGPT Adjudication: ACCEPTED)
+- **`TASK-013` — Backend HTTP API, Abort/Resume Baseline Fix & React/TypeScript Console (`src/pkg/server/api.go`, `src/pkg/server/server.go`, `src/pkg/server/api_test.go`, `src/cmd/pulse/main.go`, `src/pkg/simulation/coordinator.go`, `src/pkg/storage/postgres/simulation_repo.go`, `tests/integration/simulation_coordinator_postgres_test.go`, `web/`) — Accepted (`Flint PASS WITH FINDINGS`):**
+  - Added `/api/v1/{health,runs,runs/{id},runs/{id}/cancel,runs/{id}/resume,runs/{id}/clients,runs/{id}/clients/{cid},runs/{id}/decisions,runs/{id}/executions,runs/{id}/audit}` and `web/dist/` static SPA serving with single-writer `simController` locking and zero HMAC secret exposure.
+  - Built React 19 + TypeScript + Vite console (`web/`) with Overview, Simulation Controls, Portfolio & Holdings, Risk Telemetry, Compliance Decisions, Execution Ledger, Immutable Audit Trail, custom accessible SVG charts, and Vitest/RTL tests (`web/src/App.test.tsx`).
+  - **Resume Baseline Fix:** Persisted Tick-0 `initial_portfolios` in `simulation_runs.summary_json` inside `CreateSimulationRun` before execution, preserved `summary_json` in `FinishSimulationRun` on `ABORTED`/`FAILED`, and recovered it via `resolveResumeInitialPortfolios` during resumed-run reconciliation (`api.go` omits `summary` when `status != "COMPLETED"`).
+  - **Verification:** `npm run typecheck`, `npm test` (`2/2`), `npm run build`, `10/10` `TestAPISimulationStartCancelResumeAndReadEndpoints` (`63.311s`), `3/3` + `3/3` deterministic integration cancel/resume (`50.704s`), full `go test -count=1 ./...` (`0` skips across `18` packages), WSL `-race` (`6` packages incl. `tests/integration` `175.747s`), `gofmt -l`, `go vet`, `go build`, and `go mod verify` all passed.
+  - **Non-Blocking Findings (`T-13-F-01`–`T-13-F-08`):** `T-13-F-04` (**Medium**, non-blocking, **NOT fixed**) retains the legacy-run recovery limitation where pre-fix `simulation_runs` rows without `initial_portfolios` in `summary_json` fall back to `seed.GenerateDefaultDataset()`. *(Remaining finding descriptions/severities not invented as `docs/reviews/TASK-013-REVIEW.md` is absent. `TASK-003`–`TASK-012` remain accepted; `ADR-019` remains `Accepted — Design Only`; `TASK-014` has not started.)*
+
+---
+
+## [2026-12-05] — Phase 4 (`TASK-012`): Quantitative Benchmarks, Profiling & 10× Scale Assessment
+
+### Added / Accepted (`Flint PASS WITH FINDINGS`)
+- **`TASK-012` — Benchmarks & 10× Scale Profiling (`tests/benchmarks/micro_benchmarks_test.go`, `tests/benchmarks/e2e_scale_benchmarks_test.go`, `docs/BENCHMARKS.md`; Zero `src/` Edits) — Accepted (`Flint PASS WITH FINDINGS`):**
+  - Added isolated `testing.B` microbenchmarks (`MarketGeneration504Ticks` `30.34 ms`, `PortfolioEvaluateRebalance` `54.4 µs`, `RiskAssess` `130.7 µs`, `ComplianceEvaluate` `25.7 µs`, `ExecutionSingleTradePostgres` `13.08 ms` / `p50=12.65 ms`, `p95=15.37 ms`, `p99=24.59 ms`).
+  - Distinguished Hydrogen vs Flint measurements: required `50×504` `ProfileMarkov` remained `< 180s` (Hydrogen `36.74s`/`25.16s`/`22.03s` vs Flint `54.55s`/`28.53s`/`29.28s` for `w=1/4/8`; `ProfileFullCycle` `102.87s`); full `500×504` 10× scale completed with `AllSatisfied == true` in `207.08s` (Hydrogen) and `248.68s` (Flint) — both exceed `180s`.
+  - Documented scratch-only `pprof` hotspots, PostgreSQL `pg_stat_user_tables` activity, quantitative financial metrics across all 5 risk tiers, and non-blocking Flint findings `T-12-F-01`–`T-12-F-12` (per-ID severity table not present in `docs/reviews/`): non-monotonic `w=8` scaling in Flint's run, `500×504 > 180s`, benchmark-reporting-only `float64` in `logFinancialAndDBSummary`, unreliable Windows sub-ms `p50_ns`/`p95_ns` `0` readings, scratch-only `pprof` artifacts, and zero production optimizations implemented.
+  - Verified `gofmt -l`, `go vet ./...`, `go build ./...`, `go mod verify`, full `go test -count=1 ./...` (`0` skips), and WSL `-race`. *(Preserves `TASK-003`–`TASK-011` accepted, `ADR-019` `Accepted — Design Only`, and `TASK-013`–`TASK-014` not started.)*
+
+---
+
+## [2026-12-05] — Phase 4 (`TASK-011`): System-Wide Invariants, Concurrency & Adversarial Verification Suites
+
+### Added / Accepted (`Flint PASS WITH FINDINGS`)
+- **`TASK-011` — System-Wide Verification Harnesses (`tests/internal/pgtest/pgtest.go`, `tests/adversarial/rogue_and_policy_test.go`, `tests/adversarial/out_of_sample_crash_test.go`, `tests/invariants/system_invariants_test.go`, `tests/concurrency/race_stress_test.go`) — Accepted (`Flint PASS WITH FINDINGS`):**
+  - Added isolated-schema PostgreSQL helper `pgtest` and live DB verification suites covering `INV-01`–`INV-07` (`50×504` `ProfileMarkov`, `WorkerCount=1` vs `8` replay parity across `5050` `portfolio_valuations` core fields / `240` `positions` / `808` `market_prices` / `240` `compliance_decisions` tick/client/verdict/violated_rules), `12`-worker concurrency under live `VerifyChainIntegrity` / `ListByRun` / `ReconcileClientLedger` readers, rogue proposal blocking, dynamic DB policy mutation (`FR-02`), near-boundary single-asset probe, and out-of-sample + `100`-tick `ProfileSharpCrash` stress.
+  - **Independent Review & Verification (PostgreSQL 16.6, Zero Skipped Tests):** Flint independently reviewed and demonstrated `INV-01`–`INV-07` (`PASS WITH FINDINGS; independently acceptable`). Hydrogen's pre-review verification passed `gofmt -l`, `go vet ./...`, `go build ./...`, `go mod verify`, `tests/adversarial` (`34.402s`), `tests/invariants` (`34.911s`; `50×504` `19.499s`), `tests/concurrency` (`6.247s`; `201` reader cycles observed), full `go test -count=1 ./...` (`18` test packages), and WSL `-race` (`10` packages, `0` skips).
+  - **Non-Blocking Findings (`T-11-F-01`–`T-11-F-15`; per-ID severity table not present in `docs/reviews/`):** Documented that `INV-07` comparisons omit some valuation/decision/execution/audit fields, no dedicated cross-client token replay assertion was added, the single-asset probe is near-boundary rather than exact fee-adjusted threshold, extreme-crash threshold-specific assertions have limitations, `readerCycles > 0` is not explicitly asserted, and PostgreSQL integration tests skip when `PULSE_TEST_DATABASE_URL` is unset. *(Preserves `TASK-003`–`TASK-010` accepted, `ADR-019` `Accepted — Design Only`, and `TASK-012`–`TASK-014` not started.)*
+
+---
+
+## [2026-12-05] — Phase 3 (`TASK-010`): 50-Client × 504-Tick Simulation Coordinator & `T-10-X-02` Remediation Pass
+
+### Added / Accepted
+- **`TASK-010` — Simulation Coordinator (`00004_simulation_run_tables.sql`, `simulation_repo.go`, `src/pkg/simulation/`, `src/cmd/pulse/`, `reconcile.go` `T-09-F-03`, `engine.go` `T-10-X-02b`):**
+  - Added migration `00004_simulation_run_tables.sql` (`simulation_runs`, `portfolio_valuations`, `UD-009` `run_id` scoping on `market_prices` preserving legacy `run_id=''` compatibility, partial unique audit indexes, `-- +goose Down`).
+  - Implemented `SimulationRepository`, `audit.RecordBatchInTx`, `simulation.Coordinator` (single-goroutine `MarketAgent`, bounded worker pool, `FlushTickBarrier`, `ResumeRunID`), `VerifyRunInvariants` (`INV-01`–`INV-04`, `INV-06`), `cmd/pulse -simulate` with `PULSE_COMPLIANCE_HMAC_KEY` (`T-09-F-01`), `PersistEvaluatedBatch` (`T-09-F-02`), and `event_seq` ledger ordering (`T-09-F-03`).
+  - **Flint Independent Review (`PASS WITH FINDINGS`) & Narrow Remediation Pass:**
+    - **`T-10-X-02` (JUSTIFIED DESIGN DEVIATION):** Mixed/rejected batches execute `TX-A` (`PersistEvaluatedBatch`) + `TX-B` (`ExecuteApprovedBatch`), whereas all-approved batches execute directly through `ExecuteApprovedBatch` (stronger single-TX atomicity across proposals, risk assessments, compliance decisions, executions, and all 4 audit stages); verified by `TestSimulationAllApprovedSingleTxAndMixedBatchAtomicityT10X02`.
+    - **`T-10-X-02a` (FIXED / VERIFIED INVARIANT):** Enforced unique `ClientID`s in `Coordinator.Run`, guaranteeing `<= 1` batch per client per fresh tick (`PriorTickGrossNotional == 0 INR` on fresh ticks; `SumExecutedGrossNotionalAtTick` queried on `ResumeRunID != ""`).
+    - **`T-10-X-02b` (FIXED):** `execution.Engine` wraps `tx.Commit` errors as `ErrCommitOutcomeIndeterminate` (`EXEC_COMMIT_INDETERMINATE`), records `RolledBack: false` and `OutcomeStatus: "INDETERMINATE"` in `ExecutionFailureAuditPayload`, `CheckRunINV06Parity` never treats `INDETERMINATE` as confirmed rollback without an `executions` row, and `TestExecutionCommitAckLossIndeterminateAndRetryRecoveryT10X02b` verifies post-commit ack loss + idempotent retry recovery.
+  - **Verification (Live PostgreSQL 16.6, Zero Skipped Tests):** `gofmt -l`, `go vet ./...`, `go build ./...`, `go mod verify`, full Go suite (`tests/integration` `140.221s`), and WSL `-race` (`tests/integration` `165.638s`) all passed after final edits. *(Preserves `TASK-003`–`TASK-009` accepted, `ADR-019` `Accepted — Design Only`, `T-09-F-05` optional untouched, and `TASK-011`–`TASK-013` not started.)*
+
+---
+
 ## [2026-12-05] — Phase 2 (`TASK-009`): Atomic Execution Engine, Immutable Audit Engine & Acceptance Closure (`T-09-F-01`–`T-09-F-14`)
 
 ### Added / Accepted (Documentation Closure — Zero Code/Test/Schema Changes)

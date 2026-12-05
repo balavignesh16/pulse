@@ -1,49 +1,51 @@
 # PULSE — Yubi Engineering Campus Challenge Submission
 
-**Submission Header:** Problem 5 – Autonomous Portfolio Management System  
-**Candidate Name:** Bala  
-**Institution & Roll Identifier:** `[CONFIRM: College Name | Roll Number]`  
-**GitHub Repository Link:** https://github.com/balavignesh16/pulse  
-**Target Commit Hash:** `[UPDATE WITH FINAL FROZEN COMMIT SHA]`
-
----
+**Problem:** Problem 5 – Autonomous Portfolio Management System  
+**Candidate:** Bala Vignesh R  
+**College & Registration Number:** Vellore Institute of Technology, Chennai | 23BCE1802  
+**GitHub Repository:** https://github.com/balavignesh16/pulse  
+**Planned Release Tag:** `v1.0.0-submission` *(not yet created; recorded upon final release freeze)*
 
 ## 1. Problem Definition
-Execute continuous, autonomous multi-asset portfolio management across **50 distinct client accounts** over a **24-month (504 trading-tick)** horizon with **zero compliance breaches**, **zero unsuitable trades**, exact financial conservation (`Cash + Holdings`), idempotent execution under concurrency, and an immutable audit trail.
+PULSE models continuous, autonomous multi-asset portfolio management across **50 synthetic client accounts** over a **24-month (504 trading-tick)** simulated horizon across 8 `INR` instruments. It implements fail-closed compliance controls, exact decimal financial conservation (`Cash + Holdings`), idempotent concurrent execution, and an append-only hash-chained audit trail; reported simulations and tests satisfied the defined invariants (`INV-01`–`INV-04`/`INV-06` in run summaries; `INV-05`/`INV-07` in integration and invariant suites). *(This is a deterministic simulation platform, not live trading or real client data.)*
 
-## 2. Solution Approach with Use Case
-PULSE models wealth management as a decoupled multi-agent pipeline orchestrated in Go with PostgreSQL as the single source of truth:
-1. Seed 50 clients across 5 risk profiles (`CONSERVATIVE` to `AGGRESSIVE`) with individualized asset-class bounds, single-asset caps, restricted assets, cash floors, volatility/drawdown limits, and 8 registered `INR` instruments.
-2. At each tick (`0..504`), `MarketAgent` emits an immutable `MarketSnapshot`.
-3. Disjoint clients run concurrently in a bounded worker pool: `PortfolioAgent` proposes two-phase `SELL`-before-`BUY` rebalances, `RiskAgent` computes pre/post exposure/volatility/drawdown, and `ComplianceEngine` independently approves or rejects each leg.
-4. Rejected decisions persist with rule codes (`TX-A`) without touching execution; approved legs settle atomically (`TX-B`) with `SELECT ... FOR UPDATE` row locking and hash-chained audit logging.
-- **Key Trade-Off:** Chosen **Modular Monolith (Go + PostgreSQL)** over microservices/Kafka to enforce compliance verification, cash/position settlement, and audit hashing inside single ACID PostgreSQL transactions without distributed saga drift.
+## 2. Solution Approach & Agents
+PULSE is built as a **Modular Monolith (Go 1.24.5 + PostgreSQL 16.6)** so compliance verification, ledger settlement, and audit hashing commit atomically inside single ACID transactions:
+- **Simulation Coordinator (`src/pkg/simulation`):** Orchestrates ticks `0..504` with a single-goroutine market advance, bounded worker pool for disjoint clients, tick barrier (`TX-C`), Tick-0 `initial_portfolios` persistence for partial-tick abort/resume recovery, and post-run `INV-01`–`INV-04`/`INV-06` verification.
+- **Market Agent (`src/pkg/market`):** Emits immutable `MarketSnapshot`s per tick.
+- **Portfolio Agent (`src/pkg/portfolio`):** Evaluates drift and generates two-phase `SELL`-before-`BUY` proposals with deterministic SHA-256 `ProposalID`/`IdempotencyKey`.
+- **Risk Agent (`src/pkg/risk`):** Computes pre/post-trade exposure, rolling volatility (`RollingWindow=20`), drawdown, and risk flags.
+- **Compliance Engine (`src/pkg/compliance`):** Decoupled from `portfolio`; enforces client bounds, restricted assets, and crash freezes, signing `APPROVED` legs with HMAC-SHA256 `ApprovalToken`s (`PULSE_COMPLIANCE_HMAC_KEY`).
+- **Execution & Audit Engines (`src/pkg/execution`, `src/pkg/audit`):** Persists mixed/rejected batches via `TX-A` (`PersistEvaluatedBatch`) and settles approved legs atomically via `TX-B` (`ExecuteApprovedBatch`, `SELECT ... FOR UPDATE`), appending SHA-256 hash-chained `audit_events` serialized by `audit_chain_head FOR UPDATE`.
 
-## 3. User Interface Design
-Operational visibility is provided via structured JSON simulation summaries (`cmd/pulse -simulate`), `/healthz` & `/readyz` HTTP probes, and PostgreSQL telemetry tables (`simulation_runs`, `portfolio_valuations`, `audit_events`) rendered into trajectory/compliance visuals in `docs/assets/`. *(A React + TypeScript UI dashboard, `TASK-013`, remains a future P1 extension.)*
+## 3. User Interface & Reproducibility
+`src/pkg/server` exposes `/api/v1/health`, `/api/v1/runs`, `/api/v1/runs/{runId}/cancel`, `/api/v1/runs/{runId}/resume`, `/api/v1/runs/{runId}/clients`, `/api/v1/runs/{runId}/decisions`, `/api/v1/runs/{runId}/executions`, and `/api/v1/runs/{runId}/audit`, and serves the **React 19 + TypeScript + Vite** dashboard (`web/`) with Overview, Simulation Controls, Portfolio & Holdings, Risk Telemetry, Compliance Decisions, Execution Ledger, and Audit Trail views.
 
-## 4. System Architecture & Technical Approach
-- **Zero-`float64` Math:** All calculations use `shopspring/decimal` with Banker's half-even rounding (`ScaleMoney=2`, `ScalePrice=4`, `ScaleQuantity=6`, `ScaleWeight=6`, `ScaleMetric=8`) mapped 1:1 to PostgreSQL `NUMERIC` columns.
-- **Deterministic Market Engine:** `SplitMix64 + PCG32` (`StreamRegime`, `StreamFactors`, `StreamIdio`) + discrete Irwin–Hall ($K=12$) shocks drive a 4-state Markov/scheduled two-factor model across `252` synthetic sessions/year.
-- **Fail-Closed Compliance & HMAC Binding:** `ComplianceEngine` is decoupled from `portfolio` and signs `APPROVED` decisions with HMAC-SHA256 (`PULSE_COMPLIANCE_HMAC_KEY`), verified inside `ExecutionEngine` against live locked `portfolios` rows.
+**Single Simulation Command (after `.env` setup & healthy PostgreSQL, PowerShell isolated project example):**
+```powershell
+docker compose -p pulse-submission-fresh --env-file "$env:TEMP\pulse-fresh.env" run --rm pulse -simulate -regime=full-cycle -ticks=504 -workers=6
+```
+Run `docker compose --env-file .env up --build -d` to launch the dashboard at `http://localhost:8080`.
 
-## 5. Invariants, Concurrency & Edge Conditions
-- **`INV-01` Approved-Only Execution:** Every `executions` row links to an `APPROVED` decision and passes cryptographic token verification inside `TX-B`.
-- **`INV-02` Zero Post-Trade Violations:** Restricted assets, equity ceilings, and cash floors are enforced on every settled tick.
-- **`INV-03` Idempotency:** Global `UNIQUE(idempotency_key)` and `UNIQUE(proposal_id)` prevent double-fills across concurrent retries.
-- **`INV-04` Financial Conservation:** `ReconcileClientLedger` verifies exact cash/position conservation ordered by `audit_events.event_seq`.
-- **`INV-05` Atomicity & Recovery:** Mid-TX fault injection and `context.Cancel` roll back cleanly; interrupted runs resume from `last_completed_tick`.
-- **`INV-06` & `INV-07` Audit & Replay:** SHA-256 `audit_events` chain + `BEFORE UPDATE OR DELETE` trigger (`trg_audit_events_immutable`), plus multi-worker vs. single-worker replay parity.
+## 4. Financial Math, Algorithms & Security
+- **Zero-`float64` Math:** All production calculations use `shopspring/decimal` with Banker's half-even rounding (`RoundMoney=2dp`, `RoundPrice=4dp`, `RoundQuantity=6dp`, `RoundWeight=6dp`, `RoundMetric=8dp`) mapped 1:1 to PostgreSQL `NUMERIC`.
+- **Deterministic Market:** `SplitMix64 + PCG32` domain-separated streams + discrete Irwin–Hall ($K=12$) shocks drive a 4-state semi-Markov/scheduled two-factor model over `252` sessions/year.
+- **Fail-Closed Gate:** `ExecutionEngine` re-verifies HMAC tokens against locked `portfolios` rows and rejects missing/weak (`< 16`-byte) production keys.
 
-## 6. Empirical Benchmarks & Performance Metrics
-- **Environment:** Go `1.24.5` (`GOTOOLCHAIN=local`), PostgreSQL `16.6-alpine3.21` (Docker on Windows host, `localhost:5433`), `50` seeded clients × `504` ticks (`full-cycle`), `WorkerCount=6`.
-- **Measured Integration Run (`TestSimulationFull50Clients504TicksAndInvariantsUnder180s`):** **80.4s** (`80,406 ms` — under the 180s mandate).
-- **Measured Full CLI Showcase (`RUN-SHOWCASE-50x504` including auto-migrate + auto-seed + `INV-01`–`INV-06`):** **152.4s** (`152,415 ms`), **39,463** proposals, **2,483** approved & settled executions, **36,980** rejected with persisted rule codes, **0** execution failures, **INR 308,653.70** fees, **120,872** hash-chained audit events, and **100% invariant pass**.
+## 5. Invariants, Concurrency & Verification
+- **`INV-01`–`INV-04`:** Approved-only execution, zero post-trade breaches, global `UNIQUE(idempotency_key)`/`UNIQUE(proposal_id)`, and `ReconcileClientLedger` conservation ordered by `audit_events.event_seq`.
+- **`INV-05`–`INV-07`:** Mid-TX rollback + `ErrCommitOutcomeIndeterminate` recovery (`INV-05` in integration tests), append-only hash-chained `audit_events` protected by `BEFORE UPDATE OR DELETE` triggers (`trg_audit_events_immutable`) and integrity/completeness checks (`INV-06`), plus `WorkerCount=1` vs `8` replay parity (`INV-07` in integration/invariant suites). Verified across `18` Go test packages (`0` skips with PostgreSQL), WSL `-race`, and Vitest.
 
-## 7. Trade-Off Analysis & Scalability Limits
-- **Trade-Off:** Client-level ACID transactions (`TX-A`, `TX-B`) + batched `portfolio_valuations` (`TX-C` per tick) preserve `ADR-015` per-client parallelism while keeping `INV-05` atomicity.
-- **10× Scale Bottleneck:** `audit_chain_head ... FOR UPDATE` serializes all concurrent writers onto a single global lock during `TX-A`/`TX-B` commits, dominating wall-clock latency at 500 clients (~10× throughput). **Remediation:** Shard `audit_chain_head` per `client_id` (or periodic Merkle-tree anchor commits) to eliminate global write serialization.
+## 6. Empirical Benchmarks (`12th Gen Intel i5-12500H`, `15.63 GiB RAM`, Go `1.24.5`, PostgreSQL `16.6`)
+- **Owner-Run Fresh Verification (`pulse-submission-fresh`, `full-cycle`, `50 × 504`, `workers=6`):** `4` migrations verified, `50` clients/portfolios seeded, `status=COMPLETED`, `completed_tick=504`, `elapsed_ms=95552` (**`95.552s`** `< 180s`), `39,463` proposals, `2,483` approved/executed, `36,980` rejected, `0` execution failures, fees `INR 308,653.70`, `audit_head_seq=120,872`, `INV-01`–`INV-04` & all three `INV-06` checks `true`, `all_satisfied=true`, `violations=[]`.
+- **Hydrogen & Flint `50 × 504` Measurements:** `full-cycle` (`workers=6`): `58.12s` sim / `60.34s` wall (Hydrogen) and `78.561s` wall (Flint). `ProfileMarkov` (`w=8`): `22.03s` (Hydrogen) / `29.28s` (Flint).
+- **10× Scale (`500 × 504` `ProfileMarkov`, `w=8`):** Completed (`all_satisfied=true`, `10,650` executions) in **`207.08s`** (Hydrogen) / **`248.68s`** (Flint) — **exceeds `180s`** target.
 
-## 8. AI Assistance Audit Log (Mandatory)
-- **Tools Used:** Antigravity AI Coding Assistant (Gemini 4 Hydrogen) and independent read-only review agent (Flint).
-- **Genuine AI Flaw & Fix (`TASK-004` -> `TASK-004A`):** The AI initially assumed `shopspring/decimal.StringFixed(n)` preserved Banker's half-even rounding when formatting values for PostgreSQL `NUMERIC` columns. Independent review detected `StringFixed` actually delegates to half-away-from-zero `Round(n)` (`0.0000005` @ 6dp formatted to `0.000001` instead of `0.000000`). **Fix:** Routed all repository writes and reads explicitly through `domain.RoundQuantity`/`RoundPrice`/`RoundMoney`/`RoundWeight`/`RoundMetric` before `StringFixed`, verified with boundary regression tests.
+## 7. Tradeoffs, Bottlenecks & Limitations
+- **Bottlenecks:** `pprof` showed `56.14%` cumulative CPU in GC/allocation (`29.34%` in $O(T^2)$ `CalculatePeriodReturns`), plus single-row `audit_chain_head FOR UPDATE` + `synchronous_commit=on` (`12.65 ms` p50 execution latency).
+- **Limitations:** Pre-fix legacy `simulation_runs` rows lacking `initial_portfolios` fall back to `seed.GenerateDefaultDataset()` (`T-13-F-04`); `500×504` exceeds `180s`; benchmark reporting uses `float64` strictly outside `src/`.
+
+## 8. AI Assistance Disclosure
+Built with **Antigravity (Gemini 4 Hydrogen)**, independently reviewed by **Flint** (read-only), and adjudicated by **ChatGPT**. Key real AI flaws caught and fixed:
+1. `TASK-004` -> `TASK-004A`: `decimal.StringFixed` used half-away-from-zero instead of Banker's half-even rounding; fixed by routing all DB writes/reads through `domain.Round*`.
+2. `TASK-013` Remediation: Resumed runs without caller `InitialPortfolios` reconciled against post-abort live balances, causing negative interim cash/`INV-04` mismatch; fixed by persisting Tick-0 `initial_portfolios` in `simulation_runs.summary_json` before execution.

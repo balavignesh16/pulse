@@ -35,25 +35,41 @@ type Server struct {
 	httpServer *http.Server
 	logger     *slog.Logger
 	readiness  ReadinessChecker
+	api        *simController
+	staticDir  string
 }
 
 // New constructs the minimal HTTP server exposing liveness (/healthz) and readiness (/readyz).
 func New(addr string, logger *slog.Logger, readiness ReadinessChecker) *Server {
+	return NewWithAPI(addr, logger, readiness, nil)
+}
+
+// NewWithAPI constructs the HTTP server with optional PostgreSQL-backed dashboard API and static UI.
+func NewWithAPI(addr string, logger *slog.Logger, readiness ReadinessChecker, apiCfg *APIConfig) *Server {
+	var sc *simController
+	var staticDir string
+	if apiCfg != nil {
+		sc = newSimController(apiCfg.Pool, apiCfg.ComplianceHMACKey)
+		staticDir = apiCfg.StaticDir
+	}
 	s := &Server{
 		logger:    logger,
 		readiness: readiness,
+		api:       sc,
+		staticDir: staticDir,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
+	s.registerAPIRoutes(mux)
 
 	s.httpServer = &http.Server{
 		Addr:              addr,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 	return s
@@ -81,9 +97,10 @@ func (s *Server) Start(l net.Listener) error {
 	return err
 }
 
-// Shutdown gracefully drains active HTTP connections within ctx.
+// Shutdown gracefully drains active HTTP connections and stops any active simulation within ctx.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.logger.Info("shutting down http server")
+	s.api.shutdown()
 	return s.httpServer.Shutdown(ctx)
 }
 

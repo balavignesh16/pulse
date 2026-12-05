@@ -168,63 +168,63 @@ TASK-001 (Phase 0: Docs & Blueprint)
 
 ## Phase 3 — End-to-End Orchestration & Concurrency
 
-### `TASK-010`: 50-Client, 24-Month Multi-Agent Simulation Coordinator
+### `TASK-010`: 50-Client, 24-Month Multi-Agent Simulation Coordinator *(Accepted — Flint `PASS WITH FINDINGS`; `T-10-X-02`/`02a`/`02b` Remediation Complete)*
 - **Priority:** P0
-- **Dependencies:** `TASK-005`, `TASK-006`, `TASK-007`, `TASK-008`, `TASK-009`
-- **Scope:**
-  - Implement simulation coordinator executing continuous ticks across all 50 client accounts for 24 simulated months, including persisting generated `market_prices` snapshots (and additive `run_id` migration `00003+` per `UD-009` before concurrent/multi-run historical persistence).
-  - Support safe concurrent worker pool execution across accounts while preserving strict per-account serialization and deterministic outcome ordering.
-  - Emit structured run summary (total trades proposed, approved, rejected, executed, invariant check pass/fail, financial metrics).
+- **Dependencies:** `TASK-005`, `TASK-006`, `TASK-007`, `TASK-008`, `TASK-009` (all accepted)
+- **Scope (`00004_simulation_run_tables.sql`, `simulation_repo.go`, `src/pkg/simulation/`, `src/cmd/pulse/`, `reconcile.go` `T-09-F-03`, `engine.go` `T-10-X-02b`):**
+  - Implemented `00004` (`simulation_runs`, `portfolio_valuations`, `UD-009` `run_id` scoping on `market_prices` preserving legacy `run_id=''` compatibility), `Coordinator` (single-goroutine `MarketAgent`, bounded worker pool, `FlushTickBarrier`, `ResumeRunID`), `VerifyRunInvariants` (`INV-01`–`INV-04`, `INV-06`), `cmd/pulse -simulate` with `PULSE_COMPLIANCE_HMAC_KEY` (`T-09-F-01`), `PersistEvaluatedBatch` (`T-09-F-02`), and `event_seq` reconciliation ordering (`T-09-F-03`).
+  - **Flint Review (`PASS WITH FINDINGS`, `88.6s` `50×504`, `67.4%` combined coverage) & Remediation Pass:** `T-10-X-02` (**JUSTIFIED DESIGN DEVIATION** — all-approved single-TX settlement vs mixed-batch `TX-A`+`TX-B`, regression-tested), `T-10-X-02a` (**FIXED / VERIFIED INVARIANT** — unique `ClientID` enforcement guarantees `<=1` fresh batch/client/tick), `T-10-X-02b` (**FIXED** — `ErrCommitOutcomeIndeterminate`, `RolledBack: false`/`OutcomeStatus: "INDETERMINATE"`, `CheckRunINV06Parity` safeguard, ack-loss + retry regression test). Accepted by project owner.
 - **Completion Criteria:**
-  - End-to-end 50-client, 24-month run completes cleanly on PostgreSQL with zero compliance breaches and deterministic replay parity.
+  - End-to-end 50-client, 24-month run completes cleanly on PostgreSQL (`< 180s`) with zero compliance breaches, `INV-01`–`INV-07` verified, and deterministic replay parity *(Accepted)*.
 
 ---
 
 ## Phase 4 — Verification, Adversarial Hardening & Benchmarks
 
-### `TASK-011`: Invariant, Concurrency & Adversarial Test Suite
+### `TASK-011`: Invariant, Concurrency & Adversarial Test Suite *(Accepted — Flint `PASS WITH FINDINGS`)*
 - **Priority:** P0
-- **Dependencies:** `TASK-010`
-- **Scope:**
-  - Populate `tests/` with automated verification suites:
-    - Full-horizon invariant assertions (0 unapproved trades, 0 constraint breaches, exact financial conservation, 0 duplicate executions).
-    - Concurrency stress tests under `go test -race` (simultaneous updates, duplicate proposal replay).
-    - Adversarial tests (rogue Portfolio Agent submitting prohibited/oversized/negative/bypass proposals, flash crashes, out-of-sample seeds).
+- **Dependencies:** `TASK-010` (accepted)
+- **Scope (`tests/internal/pgtest/`, `tests/adversarial/`, `tests/invariants/`, `tests/concurrency/`):**
+  - Implemented system-wide live PostgreSQL 16.6 verification suites:
+    - `tests/invariants/system_invariants_test.go`: `INV-07` replay parity (`WorkerCount=1` vs `8` across `5050` `portfolio_valuations` core balance/weight/version fields, `240` `positions`, `808` `market_prices`, and `240` `compliance_decisions` tick/client/verdict/violated_rules) and full `50×504` `ProfileMarkov` horizon (`INV-01`–`INV-06`, `VerifyChainIntegrity`, `VerifyAuditCompleteness`).
+    - `tests/concurrency/race_stress_test.go`: `12`-worker `Coordinator.Run` concurrently with `VerifyChainIntegrity`, `ListByRun`, and `ReconcileClientLedger` (`0` errors, `0` races under WSL `-race`).
+    - `tests/adversarial/rogue_and_policy_test.go` & `out_of_sample_crash_test.go`: end-to-end rogue proposal blocking, dynamic DB policy mutation (`FR-02`), near-boundary single-asset probe, and out-of-sample seeds + `100`-tick `ProfileSharpCrash` (`INV-01`–`INV-06` satisfied).
+  - **Flint Independent Review (`PASS WITH FINDINGS; independently acceptable`):** `INV-01`–`INV-07` independently reviewed and demonstrated. Findings `T-11-F-01`–`T-11-F-15` are all non-blocking (per-ID severity table not present in `docs/reviews/`; key limitations documented: `INV-07` omits some valuation/decision/execution/audit fields, no dedicated cross-client token replay assertion, single-asset probe is near-boundary rather than exact fee-adjusted threshold, extreme-crash lacks threshold-specific assertions, `readerCycles > 0` not asserted, and DB tests skip when `PULSE_TEST_DATABASE_URL` is unset).
 - **Completion Criteria:**
-  - All unit, integration, `-race`, invariant, and adversarial suites pass 100% without skipped or relaxed assertions.
+  - All unit, integration, `-race`, invariant, concurrency, and adversarial suites pass 100% against live PostgreSQL 16.6 with **0 skipped tests** *(Accepted — Flint `PASS WITH FINDINGS`)*.
 
-### `TASK-012`: Quantitative Benchmarks & 10x Scalability Profiling
+### `TASK-012`: Quantitative Benchmarks & 10x Scalability Profiling *(Accepted — Flint `PASS WITH FINDINGS`)*
 - **Priority:** P0
-- **Dependencies:** `TASK-010`
-- **Scope:**
-  - Run Go benchmarks (`go test -bench=.`) and end-to-end timing runs.
-  - Record latency percentiles (p50, p95, p99), throughput, financial metrics (returns, volatility, Sharpe ratio, max drawdown), and 10x load test (500 clients or 10x ticks) to identify concrete bottlenecks.
-  - Document observed measurements in `docs/BENCHMARKS.md`.
+- **Dependencies:** `TASK-010` (accepted)
+- **Scope (`tests/benchmarks/micro_benchmarks_test.go`, `tests/benchmarks/e2e_scale_benchmarks_test.go`, `docs/BENCHMARKS.md`):**
+  - Added reproducible Go `testing.B` microbenchmarks (`MarketGeneration504Ticks` `30.34 ms`, `PortfolioEvaluateRebalance` `54.4 µs`, `RiskAssess` `130.7 µs`, `ComplianceEvaluate` `25.7 µs`, `ExecutionSingleTradePostgres` `13.08 ms` / `p50=12.65 ms`, `p95=15.37 ms`, `p99=24.59 ms`).
+  - Measured `50 × 504` baseline (`ProfileMarkov`: Hydrogen `36.74s`/`25.16s`/`22.03s` vs Flint `54.55s`/`28.53s`/`29.28s` for `w=1/4/8`; `ProfileFullCycle`: `102.87s` @ `w=8` — all `< 180s`) and full `10×` scale (`500 × 504` `ProfileMarkov` @ `w=8`: Hydrogen `207.08s` / Flint `248.68s`, both `> 180s`, `AllSatisfied == true`).
+  - Captured scratch-only CPU/memory `pprof` profiles (`56.14%` cum CPU in GC/allocation; `29.34%` cum `alloc_space` in `CalculatePeriodReturns`; `7.42%` in `DefaultUniverse`/`DefaultUniverseMap`) and PostgreSQL `pg_stat_user_tables` activity (`audit_chain_head FOR UPDATE` + `synchronous_commit=on`). Zero production optimizations implemented (`0` `src/` edits).
+  - **Flint Independent Review (`PASS WITH FINDINGS; independently acceptable`):** Findings `T-12-F-01`–`T-12-F-12` all non-blocking (per-ID severity table not present in `docs/reviews/`): `500×504` exceeds `180s`; worker scaling is non-monotonic at `w=8` in Flint's run; `float64` usage is strictly limited to benchmark reporting; Windows sub-ms `p50_ns`/`p95_ns` `0` readings are timer-granularity artifacts; `pprof` artifacts are scratch-only.
 - **Completion Criteria:**
-  - End-to-end sample evaluation completes well within 3 minutes.
-  - Real, unfabricated benchmark metrics recorded with full environment metadata.
+  - Required `50 × 504` sample evaluation completes well within 3 minutes (`22.03s–54.55s` Markov / `102.87s` FullCycle) *(Accepted — Flint `PASS WITH FINDINGS`)*.
+  - Real, unfabricated benchmark metrics recorded with full environment metadata in `docs/BENCHMARKS.md` *(Accepted — Flint `PASS WITH FINDINGS`)*.
 
 ---
 
 ## Phase 5 — Frontend Dashboard, Packaging & Final Submission
 
-### `TASK-013`: React + TypeScript Monitoring & Audit Dashboard
+### `TASK-013`: React + TypeScript Monitoring & Audit Dashboard *(Accepted — Flint `PASS WITH FINDINGS`; ChatGPT Adjudication: ACCEPTED)*
 - **Priority:** P1 (Important — keep lean if deadline tight)
-- **Dependencies:** `TASK-010`
-- **Scope:**
-  - Add read-only HTTP API endpoints in Go for client summaries, portfolio trajectories, compliance rejections, and audit logs.
-  - Build clean React + TypeScript UI (pinned `package-lock.json`) displaying all 50 accounts, allocation vs. constraints, risk metrics, and audit trail.
+- **Dependencies:** `TASK-010` (accepted)
+- **Scope (`src/pkg/server/api.go`, `src/pkg/server/server.go`, `src/pkg/server/api_test.go`, `src/cmd/pulse/main.go`, `src/pkg/simulation/coordinator.go`, `src/pkg/storage/postgres/simulation_repo.go`, `web/`):**
+  - Added REST API endpoints on `src/pkg/server/` (`/api/v1/health`, `/api/v1/runs`, `POST /api/v1/runs`, `POST /api/v1/runs/{runId}/cancel`, `POST /api/v1/runs/{runId}/resume`, `/api/v1/runs/{runId}/clients`, `/api/v1/runs/{runId}/clients/{clientId}`, `/api/v1/runs/{runId}/decisions`, `/api/v1/runs/{runId}/executions`, `/api/v1/runs/{runId}/audit` with `VerifyChainIntegrity` + `VerifyAuditCompleteness`) and static `web/dist/` SPA serving, with single-writer `simController` locking and zero HMAC secret exposure.
+  - Built React 19 + TypeScript + Vite dashboard (`web/src/`: `SimulationControls`, `OverviewPanel`, `PortfolioView`, `RiskView`, `ComplianceView`, `ExecutionView`, `AuditView`, custom accessible SVG `NavTrajectoryChart`, `DrawdownAndVolChart`, `AllocationBars`) + Vitest / React Testing Library tests (`web/src/App.test.tsx`).
+  - **Abort/Resume `INV-04` Root Cause & Verified Fix:** `CreateSimulationRun` now persists Tick-0 `initial_portfolios` in `simulation_runs.summary_json` before execution; `FinishSimulationRun` preserves `summary_json` on `ABORTED`/`FAILED`; `resolveResumeInitialPortfolios` supplies that baseline to `VerifyRunInvariants` -> `ReconcileClientLedger` on resume (`api.go` omits `summary` when `status != "COMPLETED"`).
+  - **Flint Independent Review (`PASS WITH FINDINGS`) & ChatGPT Adjudication (`ACCEPTED`):** Findings `T-13-F-01`–`T-13-F-08` all non-blocking (`T-13-F-04` **Medium**: legacy pre-fix `simulation_runs` rows without `initial_portfolios` in `summary_json` fall back to `seed.GenerateDefaultDataset()` — not fixed; remaining finding descriptions/severities not invented as `docs/reviews/TASK-013-REVIEW.md` is not in `docs/reviews/`).
 - **Completion Criteria:**
-  - `npm run build` succeeds in Docker; UI accurately reflects PostgreSQL simulation state without client-side compliance logic.
+  - `npm run typecheck`, `npm test` (`2/2`), `npm run build` (`web/dist/`), `10/10` server cancel/resume (`63.311s`), `3/3` + `3/3` deterministic integration cancel/resume (`50.704s`), full `go test -count=1 ./...` (`0` skips), WSL `-race` (`6` packages incl. `tests/integration` `175.747s`), `gofmt -l`, `go vet`, `go build`, and `go mod verify` PASS *(Accepted — Flint `PASS WITH FINDINGS`)*.
 
-### `TASK-014`: One-Command Execution, `README.md`, `SUBMISSION.md` & Commit Freeze
+### `TASK-014`: One-Command Execution, `README.md`, `SUBMISSION.md` & Commit Freeze *(Accepted — Flint `PASS WITH FINDINGS`; ChatGPT Adjudication: ACCEPTED)*
 - **Priority:** P0
-- **Dependencies:** `TASK-011`, `TASK-012` (and `TASK-013` if included)
-- **Scope:**
-  - Finalize `README.md` with clear architecture diagram and single one-command execution routine (`make run` / `docker compose up` / `docker run`).
-  - Draft `SUBMISSION.md` strictly <= **800 words** conforming to all 8 Yubi sections, populated only with verified metrics and real `AI_ASSISTANCE_LOG.md` findings.
-  - Verify clean clone + one-command run on sample data finishes in < 3 minutes and passes all invariant tests.
-  - Tag/record final frozen Git commit SHA prior to **Sunday 5:00 PM IST**.
-- **Completion Criteria:**
-  - Fresh-clone one-command verification passes end-to-end in < 3 minutes.
-  - `SUBMISSION.md` verified <= 800 words with candidate details and target commit SHA.
+- **Dependencies:** `TASK-011`, `TASK-012`, `TASK-013` (all accepted)
+- **Scope (`.dockerignore`, `Dockerfile`, `docker-compose.yml`, `.env.example`, `Makefile`, `README.md`):**
+  - Multi-stage `Dockerfile` (`node:24.11-alpine3.21` `npm ci && npm run build` + `golang:1.24.5-alpine3.21` `CGO_ENABLED=0` -> `alpine:3.21` non-root `USER pulse`, `WORKDIR /app`, `/app/web/dist`).
+  - **Resolved Findings:** `T-14-F-D-01` (**Medium**, `.dockerignore` exclusions), `T-14-F-C-01` (**High**, removed fixed `container_name`s in `docker-compose.yml` for isolated concurrent projects), `T-14-F-C-02` (**Medium**, `PULSE_ENV=production` default in `docker-compose.yml` & `.env.example`).
+  - **Independent Flint Review (`PASS WITH FINDINGS` — not `PASS`) & ChatGPT Adjudication (`ACCEPTED`):** Flint independently verified a fresh isolated Compose volume and `50 × 504` `full-cycle` simulation (`COMPLETED`, tick `504`, `all_satisfied=true`, `INV-01`–`INV-04` and `INV-06` satisfied, independent wall time **`78.561s`** `< 180s`; `INV-05`/`INV-07` covered by `TASK-010`/`TASK-011` test suites). Hydrogen's pre-review run (`pulse_t14_fresh_20261205`) recorded `58.12s` simulation / `60.34s` wall time, `UI_ROOT_STATUS=200`, `AUDIT_CHAIN_VERIFIED=True`, `COMPLETENESS=True`, missing-secret fail-closed, full `go test -count=1 ./...` (`0` skips), and `web` checks PASS.
+  - **Residual Limitations:** Residual non-blocking Info findings remain; `SUBMISSION.md` remains a **draft** pending user identity confirmation and final freeze; **no commit, tag, or push has occurred**; do not claim full production readiness (`T-09-F-01`, `T-13-F-04` remain documented).

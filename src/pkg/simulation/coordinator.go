@@ -20,6 +20,7 @@ import (
 	"pulse/src/pkg/portfolio"
 	"pulse/src/pkg/risk"
 	"pulse/src/pkg/storage/postgres"
+	"pulse/src/pkg/storage/seed"
 )
 
 // Coordinator orchestrates deterministic 50-client, 24-month simulation runs across
@@ -110,7 +111,12 @@ func (c *Coordinator) Run(ctx context.Context, cfg RunConfig) (SimulationSummary
 
 	portConfigs := make([]portfolio.ClientPortfolioConfig, len(loadedClients))
 	states := make([]clientRuntimeState, len(loadedClients))
+	seenClients := make(map[string]struct{}, len(loadedClients))
 	for i, lc := range loadedClients {
+		if _, dup := seenClients[lc.Client.ID]; dup {
+			return SimulationSummary{}, fmt.Errorf("%w: duplicate client_id %s in loaded clients", ErrInvalidRunConfig, lc.Client.ID)
+		}
+		seenClients[lc.Client.ID] = struct{}{}
 		portConfigs[i] = lc.ClientConfig
 		clonedPort, err := portfolio.ClonePortfolio(lc.Portfolio)
 		if err != nil {
@@ -125,7 +131,7 @@ func (c *Coordinator) Run(ctx context.Context, cfg RunConfig) (SimulationSummary
 		return SimulationSummary{}, fmt.Errorf("init portfolio agent: %w", err)
 	}
 
-	startTick, completedAtStart, histSnaps, err := c.prepareRunLifecycle(ctx, cfg, mktAgent, states)
+	startTick, completedAtStart, histSnaps, resolvedInitialPortfolios, err := c.prepareRunLifecycle(ctx, cfg, mktAgent, states)
 	if err != nil {
 		return SimulationSummary{}, err
 	}
@@ -172,7 +178,7 @@ func (c *Coordinator) Run(ctx context.Context, cfg RunConfig) (SimulationSummary
 		lastTick = tick
 	}
 
-	invReport, clientSummaries, err := c.VerifyRunInvariants(ctx, cfg.RunID, loadedClients, cfg.InitialPortfolios)
+	invReport, clientSummaries, err := c.VerifyRunInvariants(ctx, cfg.RunID, loadedClients, resolvedInitialPortfolios)
 	if err != nil {
 		return c.abortOrFailRun(ctx, cfg, effectiveProfile, lastTick, len(states), startWall, err)
 	}
@@ -188,12 +194,62 @@ func (c *Coordinator) Run(ctx context.Context, cfg RunConfig) (SimulationSummary
 	return summary, nil
 }
 
+type persistedInitialState struct {
+	InitialPortfolios map[string]domain.Portfolio `json:"initial_portfolios,omitempty"`
+}
+
+func encodeInitialPortfoliosSummary(states []clientRuntimeState, overrides map[string]domain.Portfolio) (json.RawMessage, error) {
+	initMap := make(map[string]domain.Portfolio, len(states))
+	for _, st := range states {
+		p := st.loaded.Portfolio
+		if override, ok := overrides[st.loaded.Client.ID]; ok {
+			p = override
+		}
+		initMap[st.loaded.Client.ID] = p
+	}
+	raw, err := json.Marshal(persistedInitialState{InitialPortfolios: initMap})
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(raw), nil
+}
+
+func resolveResumeInitialPortfolios(
+	overrides map[string]domain.Portfolio,
+	summaryJSON json.RawMessage,
+) (map[string]domain.Portfolio, error) {
+	if len(overrides) > 0 {
+		return overrides, nil
+	}
+	if len(summaryJSON) > 0 {
+		var parsed persistedInitialState
+		if err := json.Unmarshal(summaryJSON, &parsed); err == nil && len(parsed.InitialPortfolios) > 0 {
+			for cid, p := range parsed.InitialPortfolios {
+				if p.Positions == nil {
+					p.Positions = make(map[domain.AssetID]domain.Position)
+					parsed.InitialPortfolios[cid] = p
+				}
+			}
+			return parsed.InitialPortfolios, nil
+		}
+	}
+	ds, err := seed.GenerateDefaultDataset()
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]domain.Portfolio, len(ds.Clients))
+	for _, cs := range ds.Clients {
+		out[cs.Client.ID] = cs.InitialPortfolio
+	}
+	return out, nil
+}
+
 func (c *Coordinator) prepareRunLifecycle(
 	ctx context.Context,
 	cfg RunConfig,
 	mktAgent *market.MarketAgent,
 	states []clientRuntimeState,
-) (int, map[string]bool, []market.MarketSnapshot, error) {
+) (int, map[string]bool, []market.MarketSnapshot, map[string]domain.Portfolio, error) {
 	effectiveProfile := string(cfg.RegimeProfile)
 	if effectiveProfile == "" {
 		effectiveProfile = string(ProfileFullCycle)
@@ -202,19 +258,23 @@ func (c *Coordinator) prepareRunLifecycle(
 	if cfg.ResumeRunID == "" {
 		active, err := c.simRepo.HasActiveRun(ctx)
 		if err != nil {
-			return 0, nil, nil, err
+			return 0, nil, nil, nil, err
 		}
 		if active {
-			return 0, nil, nil, ErrActiveRunExists
+			return 0, nil, nil, nil, ErrActiveRunExists
 		}
 		if !cfg.AllowDirtyPortfolios {
 			dirty, err := c.simRepo.HasDirtyPortfolioState(ctx)
 			if err != nil {
-				return 0, nil, nil, err
+				return 0, nil, nil, nil, err
 			}
 			if dirty {
-				return 0, nil, nil, ErrDirtyPortfolioState
+				return 0, nil, nil, nil, ErrDirtyPortfolioState
 			}
+		}
+		initSummary, err := encodeInitialPortfoliosSummary(states, cfg.InitialPortfolios)
+		if err != nil {
+			return 0, nil, nil, nil, err
 		}
 		if err := c.simRepo.CreateSimulationRun(ctx, postgres.SimulationRunRecord{
 			RunID:                    cfg.RunID,
@@ -225,26 +285,31 @@ func (c *Coordinator) prepareRunLifecycle(
 			StartYear:                cfg.StartYear,
 			WorkerCount:              cfg.WorkerCount,
 			ComplianceKeyFingerprint: c.keyFingerprint,
+			SummaryJSON:              initSummary,
 		}); err != nil {
-			return 0, nil, nil, err
+			return 0, nil, nil, nil, err
 		}
-		return 0, nil, make([]market.MarketSnapshot, 0, cfg.TotalTicks+1), nil
+		return 0, nil, make([]market.MarketSnapshot, 0, cfg.TotalTicks+1), cfg.InitialPortfolios, nil
 	}
 
 	// Resume existing aborted/failed run.
 	runRec, err := c.simRepo.GetSimulationRun(ctx, cfg.ResumeRunID)
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, nil, nil, nil, err
 	}
 	if runRec.Seed != cfg.Seed ||
 		runRec.ScenarioID != cfg.ScenarioID ||
 		runRec.TotalTicks != cfg.TotalTicks ||
 		runRec.StartYear != cfg.StartYear ||
 		runRec.ComplianceKeyFingerprint != c.keyFingerprint {
-		return 0, nil, nil, fmt.Errorf("%w: resume config/HMAC fingerprint mismatch against stored run %s", ErrInvalidRunConfig, cfg.ResumeRunID)
+		return 0, nil, nil, nil, fmt.Errorf("%w: resume config/HMAC fingerprint mismatch against stored run %s", ErrInvalidRunConfig, cfg.ResumeRunID)
+	}
+	resolvedInit, err := resolveResumeInitialPortfolios(cfg.InitialPortfolios, runRec.SummaryJSON)
+	if err != nil {
+		return 0, nil, nil, nil, err
 	}
 	if err := c.simRepo.ReopenSimulationRun(ctx, cfg.ResumeRunID, cfg.WorkerCount); err != nil {
-		return 0, nil, nil, err
+		return 0, nil, nil, nil, err
 	}
 
 	histSnaps := make([]market.MarketSnapshot, 0, cfg.TotalTicks+1)
@@ -255,20 +320,20 @@ func (c *Coordinator) prepareRunLifecycle(
 		} else {
 			snap, err = mktAgent.AdvanceTick(ctx)
 			if err != nil {
-				return 0, nil, nil, err
+				return 0, nil, nil, nil, err
 			}
 		}
 		dbPrices, _, err := c.simRepo.GetRunMarketPricesAtTick(ctx, cfg.RunID, t)
 		if err != nil {
-			return 0, nil, nil, err
+			return 0, nil, nil, nil, err
 		}
 		if len(dbPrices) != len(domain.DefaultUniverse()) {
-			return 0, nil, nil, fmt.Errorf("resume run %s missing market_prices at tick %d", cfg.RunID, t)
+			return 0, nil, nil, nil, fmt.Errorf("resume run %s missing market_prices at tick %d", cfg.RunID, t)
 		}
 		snapPrices := snap.PricesMap()
 		for aid, smp := range snapPrices {
 			if !dbPrices[aid].Price.Amount.Equal(smp.Price.Amount) {
-				return 0, nil, nil, fmt.Errorf("%w: market price mismatch at tick %d for %s during resume", postgres.ErrSimulationConflict, t, aid)
+				return 0, nil, nil, nil, fmt.Errorf("%w: market price mismatch at tick %d for %s during resume", postgres.ErrSimulationConflict, t, aid)
 			}
 		}
 		histSnaps = append(histSnaps, snap)
@@ -277,12 +342,12 @@ func (c *Coordinator) prepareRunLifecycle(
 	startTick := runRec.LastCompletedTick + 1
 	priorNAVsMap, completedAtTarget, err := c.simRepo.LoadPriorValuations(ctx, cfg.RunID, startTick)
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, nil, nil, nil, err
 	}
 	for i := range states {
 		states[i].priorNAVs = priorNAVsMap[states[i].loaded.Client.ID]
 	}
-	return startTick, completedAtTarget, histSnaps, nil
+	return startTick, completedAtTarget, histSnaps, resolvedInit, nil
 }
 
 func (c *Coordinator) runTickWorkers(
@@ -367,6 +432,10 @@ func (c *Coordinator) processClientTick(
 
 	if evalRes.Action == portfolio.ActionRebalance && len(evalRes.ProposedTrades) > 0 {
 		proposals := evalRes.TradeProposals()
+		// T-10-X-02a invariant: Coordinator enforces unique ClientIDs across workers and executes
+		// at most one EvaluateBatch per (client_id, tick). Thus PriorTickGrossNotional starts at
+		// 0 INR on every fresh tick (with EvaluateBatch accumulating intra-batch legs), and DB
+		// lookup is required only on resume runs where prior partial-tick commits may exist.
 		priorGross := domain.NewINR(decimal.Zero)
 		if cfg.ResumeRunID != "" {
 			priorGross, err = c.simRepo.SumExecutedGrossNotionalAtTick(ctx, cid, tick)
@@ -425,9 +494,13 @@ func (c *Coordinator) processClientTick(
 			})
 		}
 
-		// When any leg is REJECTED, TX-A persists proposals, risk assessments, and all decisions
-		// (APPROVED + REJECTED with ViolatedRules) without sending rejected legs to execution.Engine.
-		// When all legs are APPROVED, ExecuteApprovedBatch settles everything in a single atomic TX.
+		// Justified Design Deviation (T-10-X-02):
+		// - Mixed/rejected batches call TX-A (PersistEvaluatedBatch) so ALL proposals, risk
+		//   assessments, and BOTH APPROVED and REJECTED decisions persist cleanly without sending
+		//   rejected legs to execution.Engine, then TX-B settles only approved legs.
+		// - All-approved batches skip separate TX-A and invoke ExecuteApprovedBatch directly so
+		//   proposals, risk assessments, compliance decisions, executions, and all 4 audit stages
+		//   commit/roll back together in ONE stronger atomic PostgreSQL transaction.
 		if hasRejected {
 			if err := c.simRepo.PersistEvaluatedBatch(ctx, cfg.RunID, proposals, assessmentIDs, batchRisk.LegAssessments, decisions, c.audit); err != nil {
 				return postgres.PortfolioValuationRow{}, fmt.Errorf("TX-A persist %s@%d: %w", cid, tick, err)

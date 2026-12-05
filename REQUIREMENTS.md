@@ -56,19 +56,19 @@ This document defines the functional, non-functional, and official Yubi Campus C
 
 | Req ID | Owning Component(s) | Design Doc Reference | Planned Verification Target | Current Status |
 | :--- | :--- | :--- | :--- | :--- |
-| FR-01 | Domain Core, DB Seeder | `docs/DOMAIN_MODEL.md`, `docs/DATABASE_DESIGN.md` | Seed verification + 50-account concurrent simulation | Partially Implemented (Seed: `TASK-004` Accepted; Coordinator: `TASK-010` Planned) |
-| FR-02 | Domain Core, DB Seeder, Compliance | `docs/DOMAIN_MODEL.md`, `docs/DATABASE_DESIGN.md` | Seed verification + constraint unit tests | Implemented (`TASK-004`, `TASK-008` Accepted) |
-| FR-03, FR-04 | Market Agent, Coordinator | `ARCHITECTURE.md`, `docs/DOMAIN_MODEL.md` | Market determinism & regime tests | Planned (`TASK-005`, `TASK-010`) |
+| FR-01 | Domain Core, DB Seeder | `docs/DOMAIN_MODEL.md`, `docs/DATABASE_DESIGN.md` | Seed verification + 50-account concurrent simulation | Implemented (`TASK-004`, `TASK-010`, `TASK-011` Accepted — Flint `PASS WITH FINDINGS`) |
+| FR-02 | Domain Core, DB Seeder, Compliance | `docs/DOMAIN_MODEL.md`, `docs/DATABASE_DESIGN.md` | Seed verification + constraint unit tests | Implemented (`TASK-004`, `TASK-008`, `TASK-011` Accepted; Dynamic DB Policy Mutation Verified) |
+| FR-03, FR-04 | Market Agent, Coordinator | `ARCHITECTURE.md`, `docs/DOMAIN_MODEL.md` | Market determinism & regime tests | Implemented (`TASK-005`, `TASK-010`, `TASK-011` Accepted) |
 | FR-05 | Portfolio Agent | `ARCHITECTURE.md`, `docs/DOMAIN_MODEL.md` | Rebalancing & cost-threshold unit tests | Implemented (`TASK-006` Accepted) |
 | FR-06 | Risk Agent | `ARCHITECTURE.md`, `docs/DOMAIN_MODEL.md` | Volatility, drawdown, exposure unit tests | Implemented (`TASK-007` Accepted) |
-| FR-07 | Compliance Engine | `ARCHITECTURE.md` | Boundary, fail-closed & adversarial tests | Implemented (`TASK-008` Accepted) |
-| NFR-07 | Compliance Engine, Execution Engine | `ARCHITECTURE.md` | Fault-injection & system fail-closed tests | Partially Implemented (Compliance: `TASK-008` Accepted; Execution/Rollback: `TASK-009` Accepted; Harness: `TASK-011` Planned) |
-| FR-08, NFR-01 | Execution Engine, PostgreSQL | `docs/DATABASE_DESIGN.md` | Idempotency, rollback & conservation tests | `FR-08`: Implemented (`TASK-009` Accepted; `T-09-F-01`, `T-09-F-03`–`F-07` open); `NFR-01`: Partially Implemented (`ReconcileClientLedger`: `TASK-009` Accepted; 50-account 24-month harness: `TASK-010`, `TASK-011` Planned) |
-| FR-09 | Audit Engine | `docs/DATABASE_DESIGN.md` | Audit completeness invariant query | Implemented (`TASK-009` Accepted — open lifecycle ownership gap `T-09-F-02` for Coordinator rejection persistence in `TASK-010`; Completeness Harness: `TASK-011` Planned) |
-| FR-10, YUBI-05 | All Engines + Test Harness | `docs/TESTING_STRATEGY.md` | Out-of-sample & rogue-agent test suite | Planned (`TASK-011`) |
-| FR-11 | Go API + React/TS UI | `docs/API_SPECIFICATION.md` | API integration + UI build check | Planned (`TASK-013`) |
-| NFR-02 | Simulation Coordinator | `ARCHITECTURE.md` | Seeded replay parity test | Planned (`TASK-010`, `TASK-011`) |
-| NFR-03 | Coordinator, Execution Engine | `ARCHITECTURE.md` | `go test -race` concurrency suite | Partially Implemented (Execution/Audit `-race` + live DB concurrency: `TASK-009` Accepted; Coordinator Stress Harness: `TASK-010`, `TASK-011` Planned) |
-| NFR-04, YUBI-03 | Build, Docker, Coordinator | `docs/BENCHMARKS.md` | Timed fresh-clone one-command run | Planned (`TASK-012`, `TASK-014`) |
-| NFR-05, YUBI-01 | Repo, Dockerfile, Lockfiles | `DECISIONS.md` | Clean container build verification | Planned (`TASK-002`, `TASK-014`) |
-| YUBI-02, YUBI-06, YUBI-07 | Docs & Git Governance | `AI_ASSISTANCE_LOG.md` | Pre-submission audit checklist | Planned (`TASK-014`) |
+| FR-07 | Compliance Engine | `ARCHITECTURE.md` | Boundary, fail-closed & adversarial tests | Implemented (`TASK-008`, `TASK-011` Accepted; near-boundary & rogue bypass verified, `T-11-F-01`–`F-15` non-blocking) |
+| NFR-07 | Compliance Engine, Execution Engine | `ARCHITECTURE.md` | Fault-injection & system fail-closed tests | Implemented (`TASK-008`, `TASK-009`, `TASK-010`, `TASK-011` Accepted) |
+| FR-08, NFR-01 | Execution Engine, PostgreSQL | `docs/DATABASE_DESIGN.md` | Idempotency, rollback & conservation tests | Implemented (`TASK-009`, `TASK-010`, `TASK-011` Accepted; `INV-01`–`INV-06` full-horizon verified) |
+| FR-09 | Audit Engine | `docs/DATABASE_DESIGN.md` | Audit completeness invariant query | Implemented (`TASK-009`, `TASK-010`, `TASK-011` Accepted; live chain & completeness verified) |
+| FR-10, YUBI-05 | All Engines + Test Harness | `docs/TESTING_STRATEGY.md` | Out-of-sample & rogue-agent test suite | Implemented (`TASK-011` Accepted — Flint `PASS WITH FINDINGS`; `T-11-F-01`–`F-15` non-blocking) |
+| FR-11 | Go API + React/TS UI | `docs/API_SPECIFICATION.md` | API integration + UI build check | Implemented (`TASK-013` Accepted — Flint `PASS WITH FINDINGS`; `T-13-F-01`–`F-08` non-blocking, `T-13-F-04` Medium legacy-run fallback retained) |
+| NFR-02 | Simulation Coordinator | `ARCHITECTURE.md` | Seeded replay parity test | Implemented (`TASK-010`, `TASK-011` Accepted; `INV-07` compared fields verified, omitted fields documented) |
+| NFR-03 | Coordinator, Execution Engine | `ARCHITECTURE.md` | `go test -race` concurrency suite | Implemented (`TASK-009`, `TASK-010`, `TASK-011` Accepted; 12-worker WSL `-race` stress verified, `readerCycles > 0` not asserted) |
+| NFR-04, YUBI-03 | Build, Docker, Coordinator | `docs/BENCHMARKS.md` | Timed fresh-clone one-command run | Implemented (`TASK-012` Accepted; `TASK-014` Accepted — Flint `PASS WITH FINDINGS`, `78.561s` independent / `60.34s` Hydrogen `< 180s`) |
+| NFR-05, YUBI-01 | Repo, Dockerfile, Lockfiles | `DECISIONS.md` | Clean container build verification | Implemented (`TASK-014` Accepted — Flint `PASS WITH FINDINGS`; `T-14-F-D-01`, `T-14-F-C-01`, `T-14-F-C-02` resolved) |
+| YUBI-02, YUBI-06, YUBI-07 | Docs & Git Governance | `AI_ASSISTANCE_LOG.md` | Pre-submission audit checklist | Partially Implemented (`TASK-014` packaging accepted; `SUBMISSION.md` remains draft; no commit, tag, or push has occurred) |

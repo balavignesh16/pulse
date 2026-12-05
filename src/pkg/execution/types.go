@@ -42,6 +42,10 @@ var (
 	// ErrInjectedFailure is returned when a test fault-injection hook aborts settlement before commit.
 	ErrInjectedFailure = errors.New("execution: injected failure before commit")
 
+	// ErrCommitOutcomeIndeterminate is returned when tx.Commit returns an error and the
+	// server-side commit outcome is unknown until reconciled against PostgreSQL state.
+	ErrCommitOutcomeIndeterminate = errors.New("execution: commit outcome indeterminate; verify via database state")
+
 	// ErrReconciliationFailed is returned when INV-01/INV-03/INV-04 ledger reconciliation detects a mismatch.
 	ErrReconciliationFailed = errors.New("execution: ledger reconciliation failed")
 )

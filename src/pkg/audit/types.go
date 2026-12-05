@@ -297,7 +297,7 @@ type ExecutionAuditPayload struct {
 }
 
 // ExecutionFailureAuditPayload is the JSON-canonical payload recorded in a separate
-// transaction after a failed or rolled-back execution attempt.
+// transaction after a failed, rolled-back, or commit-indeterminate execution attempt.
 type ExecutionFailureAuditPayload struct {
 	ProposalID     string `json:"proposal_id"`
 	DecisionID     string `json:"decision_id"`
@@ -309,6 +309,7 @@ type ExecutionFailureAuditPayload struct {
 	ErrorCode      string `json:"error_code"`
 	ErrorMessage   string `json:"error_message"`
 	RolledBack     bool   `json:"rolled_back"`
+	OutcomeStatus  string `json:"outcome_status,omitempty"`
 }
 
 // ChainVerificationReport summarizes VerifyChainIntegrity verification across audit_events.

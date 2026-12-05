@@ -1,6 +1,17 @@
 # syntax=docker/dockerfile:1
 
-# Stage 1: Reproducible Go build with pinned Go and Alpine versions
+# Stage 1a: Pinned Node 24 frontend build
+FROM node:24.11-alpine3.21 AS web-builder
+
+WORKDIR /web
+
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+
+COPY web/ ./
+RUN npm run build
+
+# Stage 1b: Reproducible Go build with pinned Go and Alpine versions
 FROM golang:1.24.5-alpine3.21 AS builder
 
 WORKDIR /workspace
@@ -25,6 +36,7 @@ RUN apk add --no-cache ca-certificates tzdata \
 WORKDIR /app
 
 COPY --from=builder /out/pulse /usr/local/bin/pulse
+COPY --from=web-builder /web/dist ./web/dist
 
 ENV PULSE_ENV=production \
     PULSE_HTTP_ADDR=:8080 \

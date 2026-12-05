@@ -30,42 +30,43 @@
 
 ---
 
-## 3. One-Command Execution Routine (`< 3 Minutes`)
+## 3. Reproducible Execution (`< 3 Minutes`)
 
 ### Prerequisites
 - Go `1.24.5` (`GOTOOLCHAIN=local`)
+- Node `24.x` (`npm ci` for local frontend dev/tests; bundled automatically in Docker)
 - Docker Desktop (or PostgreSQL `16.6`)
 
-### Run End-to-End Sample Evaluation (`50 Clients × 504 Ticks`)
+### Setup Local Environment (`.env`)
+Copy the template and supply **your own** unique `POSTGRES_PASSWORD` and `PULSE_COMPLIANCE_HMAC_KEY` (`>= 16` bytes). Never pass `.env.example` directly to `docker compose` and never commit `.env`:
 
 ```bash
 cp .env.example .env
-docker compose up -d postgres
+# Edit .env to set POSTGRES_PASSWORD and PULSE_COMPLIANCE_HMAC_KEY (>= 16 bytes)
 ```
 
-Once PostgreSQL is healthy (`5433:5432` on host), run the full simulation (auto-migrating `00001`–`00004`, seeding 50 clients + 8 instruments, executing ticks `0..504`, verifying `INV-01`–`INV-06`, and emitting JSON telemetry):
+### Flow A — One-Command CLI Simulation (`50 Clients × 504 Ticks`)
+On a fresh volume (`docker compose --env-file .env down -v` when resetting), `postgres` starts healthy, `pulse` applies embedded migrations `00001`–`00004`, seeds 50 clients + 8 INR instruments, executes ticks `0..504`, verifies `INV-01`–`INV-06`, and emits JSON telemetry (`status: "COMPLETED"`, `all_satisfied: true`, `< 180s`):
 
 ```bash
-# POSIX / Bash
-PULSE_REQUIRE_DB=true PULSE_AUTO_MIGRATE=true PULSE_AUTO_SEED=true \
-POSTGRES_HOST=127.0.0.1 POSTGRES_PORT=5433 POSTGRES_USER=pulse POSTGRES_PASSWORD=change_me_local_dev_only POSTGRES_DB=pulse \
-PULSE_COMPLIANCE_HMAC_KEY=change_me_local_dev_hmac_key_32b \
-make simulate
+docker compose --env-file .env up -d postgres --wait
+docker compose --env-file .env run --rm pulse -simulate -regime=full-cycle -ticks=504 -workers=6
 ```
 
-```powershell
-# PowerShell (Windows)
-$env:PULSE_REQUIRE_DB="true"; $env:PULSE_AUTO_MIGRATE="true"; $env:PULSE_AUTO_SEED="true"
-$env:POSTGRES_HOST="127.0.0.1"; $env:POSTGRES_PORT="5433"; $env:POSTGRES_USER="pulse"; $env:POSTGRES_PASSWORD="change_me_local_dev_only"; $env:POSTGRES_DB="pulse"
-$env:PULSE_COMPLIANCE_HMAC_KEY="change_me_local_dev_hmac_key_32b"
-go run ./src/cmd/pulse -simulate -regime=full-cycle -ticks=504 -workers=6
-```
+*(Note: Fresh `-simulate` runs enforce Tick-0 isolation and fail closed with `ErrDirtyPortfolioState` if run again against an already-mutated volume; use `-resume-run-id=<RUN_ID>` to resume an `ABORTED` run or `docker compose --env-file .env down -v` to reset a disposable local volume.)*
 
-Or via Docker Compose directly:
+### Flow B — Full-Stack React + TypeScript Dashboard (`http://localhost:8080`)
+Build and start both PostgreSQL and the PULSE HTTP API + React Operations Console:
+
 ```bash
-docker compose --env-file .env.example up -d postgres
-docker compose --env-file .env.example run --rm pulse -simulate -regime=full-cycle -ticks=504 -workers=6
+docker compose --env-file .env up --build -d
 ```
+
+Verify:
+- Dashboard UI: open `http://localhost:8080/` (serves bundled `web/dist/index.html`)
+- API health & capabilities: `curl http://localhost:8080/api/v1/health` (`"database":"connected"`, `"simulation_configured":true`)
+- Simulation runs: `curl http://localhost:8080/api/v1/runs`
+- From the UI, you can start, monitor, cancel (`ABORTED`), and resume simulations and inspect all 50 client portfolios, risk telemetry, compliance decisions, executions, and the verified SHA-256 audit chain.
 
 ---
 
@@ -86,24 +87,28 @@ docker compose --env-file .env.example run --rm pulse -simulate -regime=full-cyc
 ## 5. Automated Test & Verification Commands
 
 ```powershell
-# Static checks & unit tests (no DB required)
+# Static checks & unit tests
 $env:GOTOOLCHAIN="local"
 go mod verify
 gofmt -l src tests
 go vet ./...
 go build ./...
-go test -count=1 ./...
 ```
 
 ```powershell
-# Full live PostgreSQL 16.6 integration suite (0 skipped tests)
-$env:PULSE_TEST_DATABASE_URL="postgres://pulse:change_me_local_dev_only@127.0.0.1:5433/pulse?sslmode=disable"
-go test -v -count=1 ./tests/integration/...
+# Full PostgreSQL 16.6 Go test suite (0 skipped tests)
+$env:PULSE_TEST_DATABASE_URL="postgres://<POSTGRES_USER>:<POSTGRES_PASSWORD>@127.0.0.1:5433/<POSTGRES_DB>?sslmode=disable"
+go test -count=1 ./...
 ```
 
 ```bash
 # Race detector under Linux / WSL (with live PostgreSQL)
-WSLENV=PULSE_TEST_DATABASE_URL wsl go test -race -count=1 ./...
+WSLENV=PULSE_TEST_DATABASE_URL wsl go test -race -count=1 ./src/pkg/... ./tests/smoke/... ./tests/concurrency/... ./tests/integration/...
+```
+
+```bash
+# Frontend TypeScript check, Vitest suite & Vite production build
+cd web && npm ci && npm run typecheck && npm test && npm run build
 ```
 
 ---
@@ -112,14 +117,15 @@ WSLENV=PULSE_TEST_DATABASE_URL wsl go test -race -count=1 ./...
 
 ```text
 pulse/
-├── README.md                  # Architecture, execution flow, screenshots & run commands
+├── README.md                  # Architecture, execution flows, screenshots & run commands
 ├── SUBMISSION.md              # Yubi technical write-up (<= 800 words)
-├── Dockerfile                 # Multi-stage reproducible Go 1.24.5 Alpine build
-├── docker-compose.yml         # PostgreSQL 16.6 + PULSE service stack
-├── Makefile                   # build, run, simulate, test, vet, verify targets
+├── Dockerfile                 # Multi-stage Node 24 + Go 1.24.5 -> Alpine 3.21 build
+├── docker-compose.yml         # PostgreSQL 16.6 + PULSE service stack (requires .env secrets)
+├── Makefile                   # build, run, simulate, simulate-docker, web-test, web-build, up, down
 ├── docs/                      # Architecture, domain, DB, benchmark specs & visual assets
+├── web/                       # React 19 + TypeScript + Vite dashboard & Vitest suite
 ├── src/
-│   ├── cmd/pulse/             # CLI entrypoint (-simulate, -healthcheck, HTTP server)
+│   ├── cmd/pulse/             # CLI entrypoint (-simulate, -healthcheck, HTTP API + SPA server)
 │   └── pkg/
 │       ├── audit/             # Hash-chained immutable audit ledger & verifiers
 │       ├── compliance/        # Independent fail-closed policy & HMAC token engine
@@ -130,11 +136,15 @@ pulse/
 │       ├── platform/          # pgxpool DB connector & slog JSON/text logger
 │       ├── portfolio/         # Rebalancing engine, valuation & drift logic
 │       ├── risk/              # Pre/post-trade risk metrics & breach flags
-│       ├── server/            # /healthz and /readyz HTTP endpoints
+│       ├── server/            # /healthz, /readyz, /api/v1/* & static SPA server
 │       ├── simulation/        # 50x504 coordinator, worker pool, recovery & INV verifier
 │       └── storage/           # Embedded goose SQL migrations (00001-00004), seeder & repos
 └── tests/
     ├── unit/                  # Worked-example financial math tests
     ├── smoke/                 # Foundation package smoke tests
-    └── integration/           # Live PostgreSQL 16.6 ACID, race, replay & 50x504 tests
+    ├── integration/           # Live PostgreSQL 16.6 ACID, race, replay & 50x504 tests
+    ├── invariants/            # System-wide INV-01..INV-07 & 50x504 Markov suite
+    ├── concurrency/           # Multi-worker + live audit/reconcile reader race stress
+    ├── adversarial/           # Rogue proposals, dynamic DB policy & crash/OOS stress
+    └── benchmarks/            # Isolated Go microbenchmarks & 50/500-client profiling
 ```

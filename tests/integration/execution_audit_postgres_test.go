@@ -798,3 +798,66 @@ func TestExecutionBatchSellBuyInvertedIDOrderingT09F03(t *testing.T) {
 		t.Fatalf("ReconcileClientLedger failed under inverted ExecutionIDs: report=%+v err=%v", report, err)
 	}
 }
+
+func TestExecutionCommitAckLossIndeterminateAndRetryRecoveryT10X02b(t *testing.T) {
+	pool, ds := setupMigratedSeededDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	comp := makeProductionTestCompliance(t)
+	rec, _ := audit.NewRecorder(pool)
+	cs := findClientWithoutRestriction(t, ds.Clients, domain.AssetBroadMarketEquity)
+	_, snap := makeTestMarketAgentAndSnap(t)
+	req, _ := buildSmallApprovedBuy(
+		t, comp, risk.NewRiskAgent(), cs, cs.InitialPortfolio, snap,
+		"PROP-ACKLOSS-01", "IDEM-ACKLOSS-01", domain.AssetBroadMarketEquity, decimal.NewFromInt(2),
+	)
+
+	// Simulate post-commit acknowledgement loss: PostgreSQL commits cleanly, then client sees an error.
+	engAckLoss, err := execution.NewEngine(pool, comp, rec, execution.WithCommitWrapper(func(innerCtx context.Context, commitFn func(context.Context) error) error {
+		if cErr := commitFn(innerCtx); cErr != nil {
+			return cErr
+		}
+		return errors.New("simulated network EOF after SQL COMMIT")
+	}))
+	if err != nil {
+		t.Fatalf("NewEngine with CommitWrapper: %v", err)
+	}
+
+	if _, err := engAckLoss.Execute(ctx, req); !errors.Is(err, execution.ErrCommitOutcomeIndeterminate) {
+		t.Fatalf("expected ErrCommitOutcomeIndeterminate, got %v", err)
+	}
+
+	// Verify audit_events does NOT falsely claim rolled_back=true for an indeterminate commit.
+	var rolledBackFlag bool
+	var outcomeStatus, errCode string
+	if err := pool.QueryRow(ctx, `
+		SELECT (payload_json->>'rolled_back')::boolean,
+		       COALESCE(payload_json->>'outcome_status', ''),
+		       COALESCE(payload_json->>'error_code', '')
+		FROM audit_events
+		WHERE proposal_id = $1 AND stage = 'EXECUTION_FAILURE'`,
+		req.Proposal.ProposalID,
+	).Scan(&rolledBackFlag, &outcomeStatus, &errCode); err != nil {
+		t.Fatalf("query EXECUTION_FAILURE payload: %v", err)
+	}
+	if rolledBackFlag || outcomeStatus != "INDETERMINATE" || errCode != "EXEC_COMMIT_INDETERMINATE" {
+		t.Fatalf("unexpected indeterminate failure payload: rolled_back=%v outcome_status=%q error_code=%q", rolledBackFlag, outcomeStatus, errCode)
+	}
+
+	// Retry via standard engine resolves indeterminate outcome cleanly via idempotency (StatusDuplicateIgnored).
+	engClean, _ := execution.NewEngine(pool, comp, rec)
+	retryRes, err := engClean.Execute(ctx, req)
+	if err != nil || retryRes.Status != execution.StatusDuplicateIgnored {
+		t.Fatalf("expected StatusDuplicateIgnored on indeterminate retry, got res=%+v err=%v", retryRes, err)
+	}
+
+	report, err := engClean.ReconcileClientLedger(ctx, cs.Client.ID, cs.InitialPortfolio)
+	if err != nil || !report.Reconciled || report.ExecutionCount != 1 {
+		t.Fatalf("ReconcileClientLedger failed: report=%+v err=%v", report, err)
+	}
+	chain, err := rec.VerifyChainIntegrity(ctx)
+	if err != nil || !chain.Verified {
+		t.Fatalf("VerifyChainIntegrity failed: chain=%+v err=%v", chain, err)
+	}
+}
